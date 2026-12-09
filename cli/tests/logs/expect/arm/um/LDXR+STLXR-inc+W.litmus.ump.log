@@ -1,0 +1,11 @@
+Test LDXR+STLXR-inc+W Allowed
+States 4
+0:X4=0; 0:X5=0; [x]=2; 
+0:X4=0; 0:X5=1; [x]=2; 
+0:X4=2; 0:X5=0; [x]=3; 
+0:X4=2; 0:X5=1; [x]=2; 
+No
+Witnesses
+Positive: 0 Negative: 4
+Condition LDXR+STLXR-inc+W exists (0:X4=0 /\ 0:X5=0 /\ [x]=1)
+Observation LDXR+STLXR-inc+W Never 0 4

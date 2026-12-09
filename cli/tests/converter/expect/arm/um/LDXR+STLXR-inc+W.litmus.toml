@@ -1,0 +1,125 @@
+arch = "Arm"
+name = "LDXR+STLXR-inc+W"
+
+[[memory]]
+  sym = "__thread0"
+  kind = "code"
+  addr = 0x2000
+  step = 4
+  data = [0x885f7c24, 0x11000483, 0x8805fc23]
+
+[[memory]]
+  sym = "__thread1"
+  kind = "code"
+  addr = 0x3000
+  step = 4
+  data = 0xb9000020
+
+[[memory]]
+  sym = "x"
+  addr = 0x1000
+  step = 8
+  data = 0
+
+[thread]
+
+[thread."0"]
+  breakpoints = [0x200c]
+
+[thread."0".regs]
+  _PC = 0x2000
+  "R1" = 0x1000
+  "R0" = 0
+  "R2" = 0
+  "R3" = 0
+  "R4" = 0
+  "R5" = 0
+  "R6" = 0
+  "R7" = 0
+  "R8" = 0
+  "R9" = 0
+  "R10" = 0
+  "R11" = 0
+  "R12" = 0
+  "R13" = 0
+  "R14" = 0
+  "R15" = 0
+  "R16" = 0
+  "R17" = 0
+  "R18" = 0
+  "R19" = 0
+  "R20" = 0
+  "R21" = 0
+  "R22" = 0
+  "R23" = 0
+  "R24" = 0
+  "R25" = 0
+  "R26" = 0
+  "R27" = 0
+  "R28" = 0
+  "R29" = 0
+  "R30" = 0
+  "SCTLR_EL1" = 0x200
+  "TCR_EL1" = 0
+  "ID_AA64MMFR1_EL1" = 0
+  "ELR_EL1" = 0
+  "ESR_EL1" = 0
+  "SPSR_EL1" = 0
+  "FAR_EL1" = 0
+  "PAR_EL1" = 0
+  CurrentEL = 0
+  SPSel = 0
+  NZCV = 0
+  DAIF = 0
+
+[thread."1"]
+  breakpoints = [0x3004]
+
+[thread."1".regs]
+  _PC = 0x3000
+  "R0" = 2
+  "R1" = 0x1000
+  "R2" = 0
+  "R3" = 0
+  "R4" = 0
+  "R5" = 0
+  "R6" = 0
+  "R7" = 0
+  "R8" = 0
+  "R9" = 0
+  "R10" = 0
+  "R11" = 0
+  "R12" = 0
+  "R13" = 0
+  "R14" = 0
+  "R15" = 0
+  "R16" = 0
+  "R17" = 0
+  "R18" = 0
+  "R19" = 0
+  "R20" = 0
+  "R21" = 0
+  "R22" = 0
+  "R23" = 0
+  "R24" = 0
+  "R25" = 0
+  "R26" = 0
+  "R27" = 0
+  "R28" = 0
+  "R29" = 0
+  "R30" = 0
+  "SCTLR_EL1" = 0x200
+  "TCR_EL1" = 0
+  "ID_AA64MMFR1_EL1" = 0
+  "ELR_EL1" = 0
+  "ESR_EL1" = 0
+  "SPSR_EL1" = 0
+  "FAR_EL1" = 0
+  "PAR_EL1" = 0
+  CurrentEL = 0
+  SPSel = 0
+  NZCV = 0
+  DAIF = 0
+
+[final]
+  assertion = {and = [{"0:X4" = 0}, {"0:X5" = 0}, {x = 1}]}

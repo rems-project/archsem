@@ -1,0 +1,15 @@
+arch = "AArch64"
+name = "LDXR+STLXR-inc"
+symbolic = ["x"]
+
+[thread.0]
+init = { X1 = "x" }
+code = """
+	LDXR W4,[X1]
+	ADD W3,W4,#1
+	STLXR W5,W3,[X1]
+"""
+
+[final]
+expect = "sat"
+assertion = "0:X4 = 0 & 0:X5 = 0 & *x = 1"

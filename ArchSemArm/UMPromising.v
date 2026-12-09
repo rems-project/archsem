@@ -68,7 +68,8 @@ Module Memory.
   Definition promise : Msg.t → Exec.t t string nat := promise.
   Definition fulfill : Msg.t → list nat → t → option nat := fulfill.
   Definition read_from : address → N → memoryMap → t → _ := read_from Some.
-  Definition read_all : address → N → memoryMap → t → _ := read_all Some.
+  Definition read_all_btw : address → N → memoryMap → t → _ :=
+    read_all_btw Some.
   Definition read_initial : address → N → memoryMap → t → _ := read_initial Some.
   Definition to_memMap : memoryMap → t → memoryMap := to_memMap Some.
   Definition exclusive : nat → address → N → nat → nat → t → Prop := exclusive Some.
@@ -252,6 +253,16 @@ Module TState.
   #[global] Instance Decision_no_promises_until (v : view) (ts : t) :
       Decision (no_promises_until v ts).
   Proof. unfold_decide. Defined.
+
+  (** Compute the minimum of all pending write promises that overlap a
+      footprint, or [vmax_t + 1] if there are none *)
+  Definition min_promise_to_footprint (mem : Memory.t) (addr : address)
+      (size : N) (ts : t) : view :=
+    let vmax_t := length mem in
+    ts.(prom)
+    |> filter (λ p, if mem !! p is Some msg
+                    then Msg.overlap addr size msg else False)
+    |> foldr min (vmax_t + 1)%nat.
 End TState.
 
 (** Intra instruction state for propagating views inside an instruction *)
@@ -305,7 +316,9 @@ Definition read_fwd (fwdb : gmap address FwdItem.t) (macc : mem_acc)
 
 (** Performs a multi-byte memory read. This involves multiple steps:
     - Computing the minimum view
-    - Reading main memory at all interesting timestamps with [Memory.read_all]
+    - Computing the maximum view, before any outstanding overlapping promise
+    - Reading main memory at all interesting timestamps with
+      [Memory.read_all_btw]
     - Applying forwarding ([read_fwd])
     - Do a coherence check
     - Update all the views that should be updated
@@ -323,7 +336,12 @@ Definition read_mem (addr : address) (size : N) (macc : mem_acc) (imem : memoryM
   let vcoh := TState.min_cohs addrs ts in
   let vpre := vaddr ⊔ vbob in
   mem ← mget PPState.mem;
-  candidates ← mlift $ Memory.read_all addr size imem mem (vpre ⊔ vcoh);
+  (* Reading from an outstanding promise or later would make it unfulfillable.
+     Forwarded writes are already before any outstanding promise to the same
+     byte, this is checked in [write_mem]. *)
+  let tmax := (TState.min_promise_to_footprint mem addr size ts - 1)%nat in
+  candidates ← mlift $
+    Memory.read_all_btw addr size imem mem (vpre ⊔ vcoh) tmax;
   candidate ← mchoosel candidates;
   let tread := max_list_with snd candidate in
   (* Record every atomic RMW read so the later write can check atomicity and
@@ -362,6 +380,7 @@ Definition read_mem (addr : address) (size : N) (macc : mem_acc) (imem : memoryM
     - Compute the minimum view of the write
     - Discard if the write is not compatible with that view or coherence checks
     - Discard if the write is supposed to be atomic, but other writes intervened
+    - Discard if the write would make an outstanding promise unfulfillable
     - Update all the views that should be updated
     - Set the forwarding bank
     - If a new promise was added, return its minimum view, otherwise [None] *)
@@ -394,6 +413,9 @@ Definition write_mem (tid : nat) (addr : address) (size : N) (macc : mem_acc)
   vdata ← mget (IIS.strict ∘ PPState.iis);
   let vpre := vdata ⊔ ts.(TState.vcap) ⊔ vbob in
   guard_discard (vpre < time ∧ ∀ a ∈ addrs, ts.(TState.coh) !!! a < time)%nat;;
+  (* Writing after another outstanding overlapping promise would make it
+     unfulfillable *)
+  guard_discard (time ≤ TState.min_promise_to_footprint mem addr size ts)%nat;;
   mset (TState.prom ∘ PPState.state) $ filter (λ t, t ≠ time);;
   mset PPState.state $ TState.update_cohs (map (., time) addrs);;
   mset PPState.state $ TState.update TState.vwr time;;
