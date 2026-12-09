@@ -719,6 +719,9 @@ Module TLB.
     Definition is_table {lvl} (tlbe : t lvl) := is_table lvl (pte tlbe).
     #[export] Typeclasses Transparent is_table.
 
+    Definition is_leaf {lvl} (tlbe : t lvl) := is_accessible_final lvl (pte tlbe).
+    #[export] Typeclasses Transparent is_leaf.
+
     Definition next_table {lvl} (tlbe : t lvl) : pn := next_table (pte tlbe).
 
     Program Definition append {lvl clvl : Level}
@@ -774,6 +777,8 @@ Module TLB.
     Definition pte (fe : t) : bv 64 := Entry.pte (entry fe).
     Definition is_table (fe : t) : Prop := Entry.is_table (entry fe).
     #[export] Typeclasses Transparent is_table.
+    Definition is_leaf (fe : t) : Prop := Entry.is_leaf (entry fe).
+    #[export] Typeclasses Transparent is_leaf.
 
     (** Give the page the last PTE resides in. *)
     Definition cur_table (fe : t) : pn :=
@@ -792,20 +797,26 @@ Module TLB.
         (Entry.make 0%fin val_ttbr [#pte]).
 
     (** Extend a full entry with the PTE found at index [idx] of the table it
-        points to, giving the corresponding full entry at the next level. Fails
-        on leaf level entries, which have no child level. *)
-    Definition append (fe : t) (idx : bv 9) (pte : bv 64) : result string t :=
+        points to, giving the corresponding full entry at the next level.
+        When [check_global] is true (ASID-tagged Stage-1 regimes), global
+        leaves drop their tag; when false (Stage 2 or non-ASID regimes), the
+        tag is always preserved. Fails on leaf level entries, which have no
+        child level. *)
+    Definition append_gen (check_global : bool) (fe : t) (idx : bv 9)
+        (pte : bv 64) : result string t :=
       match inspect $ child_lvl (lvl fe) with
       | Some clvl eq:e =>
           (let CHILD := child_lvl_add_one _ _ e in
           let cva : prefix clvl := bv_concat (prefix_bits clvl) (va fe) idx in
-          (* A global entry drops the ASID tag from the context *)
-          let casid := if bool_decide (is_global clvl pte) then None
+          let casid := if check_global && bool_decide (is_global clvl pte) then None
                        else asid fe in
           let cctxt := Ctxt.make clvl (upper fe) cva casid in
           Ok (existT cctxt (Entry.append (entry fe) pte CHILD)) : result string _)
       | None eq:_ => Error "Cannot extend a leaf level TLB entry"
       end.
+
+    Definition append (fe : t) (idx : bv 9) (pte : bv 64) : result string t :=
+      append_gen true fe idx pte.
   End FE.
   Export (hints) FE.
 
@@ -882,6 +893,18 @@ Module TLB.
             acc (hget lvl vatlb))
         [] (enum Level).
 
+    (** Collect all currently active full entries *)
+    Definition active_entries (vatlb : t) : list FE.t :=
+      foldl (λ acc lvl,
+          map_fold (λ ndctxt entries acc,
+              foldl (λ acc '(entry, evs),
+                  if evs is (Entry.Load, _) :: _
+                  then FE.make_nd lvl ndctxt entry :: acc
+                  else acc)
+                acc entries)
+            acc (hget lvl vatlb))
+        [] (enum Level).
+
     (** List all entries of the TLB, grouped by context: each element pairs
         a context with all of its entries and their events. *)
     Definition entries_by_ctxt (vatlb : t)
@@ -895,385 +918,7 @@ Module TLB.
   End VATLB.
   Export (hints) VATLB.
 
-  Record t :=
-    make {
-        vatlb : VATLB.t;
-
-        (** Map from physical page numbers to the list of 8-byte aligned addresses
-            that are present in memory. This is immutable during execution. *)
-        pte_present : gmap pn (list (bv 9));
-
-        (** Map from physical page numbers to TLB entries that point to them *)
-        next_table_cache : gmap pn (list FE.t);
-
-        (** Roots active at the end of memory, with their visibility times. *)
-        asid_roots : list ((bv 16 * bv 64 * bool) * nat);
-
-        (** ETS level. Cannot be dynamically changed in this model. ETS1 is
-            deprecated by Arm and behaves the same as ETS0 *)
-        ets : N;
-      }.
-
-  (** Compute the [pte_present] field from the initial memory: for each physical
-      page, the list of 8-byte slots of that page (identified by their index in
-      the page) whose 8 bytes are all present in [init].  *)
-  Definition get_pte_present (init : memoryMap) : gmap pn (list (bv 9)) :=
-    (* For each page and each 8-byte slot of that page, count how many of its
-       bytes are in [init]. Since each address is visited once, a slot is fully
-       present exactly when its count reaches 8 *)
-    let counts : gmap pn (gmap (bv 9) N) :=
-      map_fold
-        (λ pa _ acc,
-          (* Physical addresses above 2^48 are not covered by any page number *)
-          if bool_decide (bv_extract 48 pa_unused_bits pa = 0%bv) then
-            partial_alter
-              (λ slots,
-                slots |> default ∅
-                      |> partial_alter
-                           (λ cnt, cnt |> default 0%N |> N.succ |> Some)
-                           (bv_extract 3 9 pa)
-                      |> Some)
-              (pa_to_pn pa) acc
-          else acc)
-        ∅ init
-    in
-    omap
-      (λ slots,
-        let idxs :=
-          map_fold
-            (λ idx cnt acc, if bool_decide (cnt = 8%N) then idx :: acc else acc)
-            [] slots
-        in if idxs is [] then None else Some (reverse idxs))
-      counts.
-
-
-  (** ** TLB filling *)
-
-  (** The TLB filling monad *)
-  Notation tlb_mon := (stateT t (result string)).
-
-  Section TLBFill.
-    Context (tid : nat) (imem : memoryMap) (mem : Memory.t).
-
-    (** *** TLB filling for an event *)
-    (** TLB filling at a specific time. All function assume that the TLB is
-        filled until exactly just before [time]. This means:
-        - No events at [time] or after is recorded
-        - If an entry is already loaded and the current event at [time] doesn't
-          affect it, then it is not explored further *)
-    Section TLBFillTime.
-      Context (time : nat).
-
-      (** Ensure an entry is in TLB at [time], returns true if it was just
-      loaded or re-loaded at [time] *)
-      Definition fill_entry (entry : FE.t) : tlb_mon bool :=
-        events ← mget ((.!! entry) ∘ vatlb);
-        if events is Some l then
-          if l is (Entry.Load, _) :: _ then mret false
-          else
-            msetv ((.!! entry) ∘ vatlb) (Some ((Entry.Load, time) :: l));;
-            mret true
-        else
-          msetv ((.!! entry) ∘ vatlb) (Some [(Entry.Load, time)]);;
-          ( if decide (FE.is_table entry) then
-              mset next_table_cache (alter_default (entry::.) (FE.next_table entry))
-            else mret ());;
-          mret true.
-
-      (** Return a list of newly reachable level 0 entries (and add them) from a
-          list of register contexts (asid, root, upper) *)
-      Definition fill_root (asid_roots : list (bv 16 * bv 64 * bool)) :
-          tlb_mon (list FE.t) :=
-        for (asid, val_ttbr, upper) in asid_roots do
-          let lvl0_pn := ttbr_root_table val_ttbr in
-          indexes ← mget ((.!!!lvl0_pn) ∘ pte_present);
-          for idx in indexes do
-            let pte_addr := index_table lvl0_pn idx in
-            if Memory.read_word pte_addr imem mem time is Ok memval then
-              if decide (is_table 0%fin memval) then
-                let entry := FE.make0 upper idx asid val_ttbr memval in
-                loaded ← fill_entry entry;
-                if loaded : bool then mret [entry] else mret []
-              else mret []
-            else
-              (* Error for required entries missing are checked by requiring at
-                least on entry during translation *)
-              mret []
-          end |$> List.concat
-        end |$> List.concat.
-
-      (** Fill all entry reachable from [entry] one level down. Returns all new
-          table entries that need to be explored further. Assumes [entry] is a
-          table entry *)
-      Definition fill_from_entry (entry : FE.t) : tlb_mon (list FE.t) :=
-        guard_or "Fill_from_entry should only take tables" (FE.is_table entry);;
-        let next_pn := FE.next_table entry in
-        indexes ← mget ((.!!!next_pn) ∘ pte_present);
-        clvl ← othrow "Filling from level 3 entry" (child_lvl (FE.lvl entry));
-        for idx in indexes do
-          let pte_addr := index_table next_pn idx in
-          if Memory.read_word pte_addr imem mem time is Ok memval then
-            if decide (is_tlb_fillable clvl memval) then
-              next_entry ← mlift $ FE.append entry idx memval;
-              loaded ← fill_entry next_entry;
-              if loaded : bool then
-                if decide (is_table clvl memval)
-                then mret [next_entry]
-                else mret []
-              else mret []
-            else mret []
-          else
-            (* Error for required entries missing are checked by requiring at
-              least on entry during translation *)
-            mret []
-        end |$> List.concat.
-
-      (** Take a list of table entries and fill from all of them and returns the
-          resulting new next level table entries *)
-      Definition fill_from_entries_step (entries : list FE.t) : tlb_mon (list FE.t) :=
-        for entry in entries do
-          fill_from_entry entry
-        end |$> List.concat.
-
-      (** Fill from a list of table entries all the way down. *)
-      Definition fill_from_entries (entries : list FE.t) : tlb_mon () :=
-        entries ← fill_from_entries_step entries;
-        entries ← fill_from_entries_step entries;
-        entries ← fill_from_entries_step entries;
-        (* All entries should have pushed down as there is only 3 levels to push
-          through so this should be terminated, will need to change with stage
-          2, or a different configuration *)
-        guard_or' "fill_from_entries messed up" (entries = []).
-
-      (** Fill all entries reachable from a list of register contexts (asid,
-          root, upper) *)
-      Definition fill_from_roots (asid_roots : list (bv 16 * bv 64 * bool)) : tlb_mon () :=
-        entries ← fill_root asid_roots;
-        fill_from_entries entries.
-
-      (** Get all active table entries pointing to a page table. Active means
-          currently in TLB and using an active ASIDs (which means they could be
-          reloading new children entries now if that page was modified). *)
-      Definition get_relevant_entries (asids : list (bv 16)) (page : pn)
-        : tlb_mon (list FE.t) :=
-        relevant_entries ← mget ((.!!!page) ∘ next_table_cache);
-        vatlb ← mget vatlb;
-        relevant_entries
-        |> filter (λ fe, VATLB.is_active vatlb fe ∧ FE.is_active_asid asids fe)
-        |> mret.
-
-      (** Update the TLB for the write that is present at [time] based on the
-          provided context roots (asid, root, upper). This assumes that [write]
-          is indeed the event that happened at [time] *)
-      Definition fill_write (asid_roots : list (bv 16 * bv 64 * bool))
-          (write : Msg.t) : tlb_mon () :=
-        let addr := Msg.addr write in
-        let page := pa_to_pn addr in
-        guard_or "SCA write across pages"
-          (page = pa_to_pn (addr_addN addr (N.pred (Msg.size write))));;
-        let relevant_asid_roots :=
-          filter (λ '(_, val_ttbr, _), ttbr_root_table val_ttbr = page) asid_roots
-        in
-        lvl0_entries ← fill_root relevant_asid_roots;
-        let asids := asid_roots.*1.*1 |> remove_dups in
-        relevant_entries ← get_relevant_entries asids page;
-        fill_from_entries (lvl0_entries ++ relevant_entries).
-
-
-      (** Decide if a full entry is affected by an invalidation by asid *)
-      Definition affects_asid (asid : bv 16) (fe : FE.t) : Prop :=
-        if (FE.asid fe) is Some te_asid then te_asid = asid else False.
-      Instance Decision_affects_asid (asid : bv 16) (fe : FE.t) :
-        Decision (affects_asid asid fe).
-      Proof. unfold_decide. Defined.
-
-      (** Decide if a full entry is affected by an invalidation by va *)
-      Definition affects_va (upper : bool) (vpn : pn) (last : bool)
-          (fe : FE.t) : Prop :=
-        (vpn_prefix (FE.lvl fe) vpn = (FE.va fe))
-        ∧ (if last then is_final (FE.lvl fe) (FE.pte fe) else True)
-        ∧ (upper = FE.upper fe).
-      Instance Decision_affects_va (upper : bool) (vpn : pn) (last : bool)
-                                    (fe : FE.t):
-        Decision (affects_va upper vpn last fe).
-      Proof. unfold_decide. Defined.
-
-      (** Decide if TLBI instruction affects a given full entry *)
-      Definition affects (tlbi : TLBI.t) (fe : FE.t): Prop :=
-        match tlbi with
-        | TLBI.All tid => True
-        | TLBI.Va tid asid upper vpn last =>
-          (FE.asid fe = None ∨ affects_asid asid fe)
-          ∧ affects_va upper vpn last fe
-        | TLBI.Asid tid asid => affects_asid asid fe
-        | TLBI.Vaa tid upper vpn last => affects_va upper vpn last fe
-        end.
-      Instance Decision_affects (tlbi : TLBI.t) (fe : FE.t):
-        Decision (affects tlbi fe).
-      Proof. unfold_decide. Defined.
-
-      (** Updates the TLB for the TLBI that is present at [time] based on the
-          provided context roots (asid, root, upper). This assumes that [tlbi]
-          is indeed the event that happened at [time] and that the current
-          thread is the recipient. This invalidates all affected entries and
-          then reloads the ones that are still reachable (which can lead to
-          having TLBi and then a load at the same timestamp for those entries.
-
-          The reloading strategy is different depending on whether this is a
-          last-level TLBI or not *)
-      Definition fill_tlbi (asid_roots : list (bv 16 * bv 64 * bool))
-          (tlbi : TLBI.t) : tlb_mon () :=
-        let last := TLBI.last tlbi in
-        let tid := TLBI.tid tlbi in
-        (* Rollback can leave entries that have not been loaded yet. *)
-        let invalidate evs :=
-          if evs is [] then [] else (Entry.Tlbi tid, time) :: evs
-        in
-        if last then
-          (* For last TLBI invalidation, reloading from top won't work because
-          parent entries are not invalidated, but reloading from parent entries
-          works directly so it's a different reloading algorithm than from
-          non-last TLBIs. This works because all non-last TLBIs invalidate the
-          whole chain of entries *)
-          let asids := asid_roots.*1.*1 |> remove_dups in
-          vatlb' ← mget vatlb;
-          entries ← mget (VATLB.collect_fe (affects tlbi) ∘ vatlb);
-          parent_entries ← for entry in entries do
-            let page := FE.cur_table entry in
-            mset vatlb (alter invalidate entry);;
-            get_relevant_entries asids page
-          end |$> List.concat;
-          fill_from_entries parent_entries
-        else
-          let inv_if_affected fe evs :=
-            if decide (affects tlbi fe) then
-              invalidate evs
-            else evs
-          in
-          mset vatlb (VATLB.map_fe inv_if_affected);;
-          fill_from_roots asid_roots.
-
-      (** Updates the TLB for the event that is present at [time] based on the
-          provided context roots (asid, root, upper). This assumes that [ev] is
-          indeed the event that happened at [time] *)
-      Definition fill_event (asid_roots : list (bv 16 * bv 64 * bool))
-          (ev : Ev.t) : tlb_mon () :=
-        match ev with
-        | Ev.Msg msg => fill_write asid_roots msg
-        | Ev.Tlbi tlbi recipient _ =>
-            if decide (tid = recipient) then fill_tlbi asid_roots tlbi else mret ()
-        end.
-    End TLBFillTime.
-
-    (** *** TLB filling top-level *)
-    (** This provides the top-level TLB function. Whenever an TLB-relevant event
-        happens, the TLB must be updated with those function.
-
-        In theory given a local event list and a memory history, the TLB value
-        should be the same (except maybe for some entries with empty event
-        lists). In other words the context functions [fill_cse] and
-        [fill_asid_root] should commute with [fill_promise] (as long as the time
-        of the first two is before the end of memory). This fact has not been
-        proven though. *)
-
-    (** Load [tmin..tmax], activating roots after the event at their timestamp.
-        Assumes the TLB is loaded up to [tmin] excluded and [length mem = tmax]. *)
-    Fixpoint fill_from_btw (asid_roots : list ((bv 16 * bv 64 * bool) * nat))
-        (tmin tmax : nat) (mem : Memory.t) : tlb_mon () :=
-      if decide (tmax < tmin) then mret () else
-      if tmax is S ntmax then
-        if mem is ev :: nmem then
-          let active := filter (λ '(_, time), time < tmax) asid_roots in
-          let added := filter (λ '(_, time), time = tmax) asid_roots in
-          fill_from_btw active tmin ntmax nmem;;
-          fill_event tmax active.*1 ev;;
-          fill_from_roots tmax added.*1
-        else mthrow "fill_from_btw: Invalid precondition"
-      else mthrow "fill_from_btw: Invalid precondition".
-
-    (** Load from [time] to the end of memory.
-        Assumes the TLB is loaded up to [time] excluded. *)
-    Definition fill_from (asid_roots : list ((bv 16 * bv 64 * bool) * nat))
-        (time : nat) : tlb_mon () :=
-      fill_from_btw asid_roots time (length mem) mem.
-
-    (** Rolls back to how the TLB was just after processing memory event [time]
-     *)
-    Definition roll_back (time : nat) : tlb_mon () :=
-      mset vatlb (VATLB.map_fe (λ _, filter (λ '(_, evtime), evtime ≤ time))).
-
-    (** Applies the effect of a CSE to the TLB, with the post-CSE values of
-        TTBRs *)
-    Definition fill_cse (time : nat) (ttbr0 : bv 64) (ttbr1 : option (bv 64)) :
-      tlb_mon () :=
-      (* We have to roll_back the TLB to before the CSE and then reload with the
-         new context. The fact that we are doing a CSE at timestamp [time]
-         proves that none of the entry we are rolling back were actually used
-         po-before the CSE *)
-      roll_back time;;
-      let asid := bv_extract 48 16 ttbr0 in
-      let asid_roots' :=
-        (** If the TTBR1 doesn't exist, we just don't use the upper address
-            space. *)
-        if ttbr1 is Some ttbr1
-        then [(asid, ttbr0, false, time); (asid, ttbr1, true, time)]
-        else [(asid, ttbr0, false, time)]
-      in
-      msetv asid_roots asid_roots';;
-      fill_from asid_roots' (S time).
-
-    (** Adds a new root context to the TLB at time [time] (Which means that new
-        context is visible after that [time]. This is done by sytem register
-        writes *)
-    Definition fill_asid_root (asid_root : bv 16 * bv 64 * bool) (time : nat) :
-        tlb_mon () :=
-      (* TLBIs can affect every root, so roll back and refill them together. *)
-      roll_back time;;
-      mset asid_roots ((asid_root, time)::.);;
-      fill_from_roots time [asid_root];;
-      roots ← mget asid_roots;
-      fill_from roots (S time).
-
-    (** Adds a new event at the end of memory. This is called whenever a promise
-        is made. *)
-    Definition fill_promise (ev : Ev.t) : tlb_mon () :=
-      asid_roots ← mget asid_roots;
-      fill_event (length mem) asid_roots.*1 ev.
-
-  End TLBFill.
-
-
-  (** ** TLB initialisation *)
-
-  (** Get the ETS value from the initial register map *)
-  Definition get_ets (iregs : registerMap) : result string N :=
-  mmfr1 ← othrow "ETS is indicated in the ID_AA64MMFR1_EL1 register value" $
-    reg_lookup ID_AA64MMFR1_EL1 iregs;
-  mmfr1 |> bv_extract 36 4 |> bv_unsigned |> Z.to_N |> mret.
-
-  (** Returns an intial TLB value for an initial state. Assumes Regime_EL10 for
-      now, will need to be updated when supporting multiple regimes *)
-  Definition init (tid : nat) (imem : memoryMap) (iregs : registerMap) :
-      result string t :=
-    tcr_val ← othrow "TCR_EL1 is not set" $ reg_lookup TCR_EL1 iregs;
-    guard_or "TCR_EL1.A1 = 1 is not supported" (bv_extract 22 1 tcr_val = 0%bv);;
-    ttbr0 ← othrow "TTBR0_EL1 not set" $ reg_lookup TTBR0_EL1 iregs;
-    let asid := bv_extract 48 16 ttbr0 in
-    let asid_roots :=
-      (** If the TTBR1 doesn't exist, we just don't use the upper address space,
-      in that same way that if a PTE is missing we don't load it. If a upper VA
-      is used the model will crash saying there is no entry for that VA *)
-      if reg_lookup TTBR1_EL1 iregs is Some ttbr1
-      then [((asid, ttbr0, false), 0%nat); ((asid, ttbr1, true), 0%nat)]
-      else [((asid, ttbr0, false), 0%nat)]
-    in
-    ets ← get_ets iregs;
-    make VATLB.init (get_pte_present imem) ∅ asid_roots ets
-    |> fill_from_roots imem [] 0 asid_roots.*1
-    |$> fst.
-
-
-  (** ** TLB lookup *)
+  (** ** TLB lookup results and shared walk helpers *)
 
   (** A [TLB.Result.t] is a possible result of looking up the TLB for a specific
       context *)
@@ -1326,29 +971,10 @@ Module TLB.
       foldl (λ acc r, merge_into r acc) [] rs.
   End Result.
 
-  Section TLBLookup.
-    Context (tid : nat) (imem : memoryMap) (mem : Memory.t).
-    Context (tlb : TLB.t).
-    Context (ifetch : bool) (upper : bool) (vpn : pn).
+  Section ResultHelpers.
+    Context (tid : nat) (imem : memoryMap) (mem : Memory.t) (ifetch : bool).
 
-    (** Get all global ctxts that are relevant for the address being translated,
-        There are only leaf global entries, so level 0 is irrelevant. *)
-    Definition get_global_Ctxts :=
-      map (λ lvl, Ctxt.make lvl upper (vpn_prefix lvl vpn) None)
-         [1; 2; 3]%fin.
-
-    (** Get all contexts that are relevant for the given va and [asid] *)
-    Definition get_asid_Ctxts (asid : bv 16) :=
-      map
-        (λ lvl, Ctxt.make lvl upper (vpn_prefix lvl vpn) (Some asid))
-        (enum Level).
-
-    (** Get all full entries that come from the list of contexts *)
-    Definition get_fes (ctxts : list Ctxt.t) :
-        list (FE.t * Entry.events) :=
-      ctxts |> map (VATLB.get_fe tlb.(vatlb)) |> List.concat.
-
-    (** Get all TLB result for the given entry parameters and list of events
+    (** Get all TLB results for the given entry parameters and list of events
         that are between [tmin] and [tmax] included. *)
     Fixpoint get_results_from_events (ttbr : bv 64) (path : list (bv 64))
         (events : Entry.events) (tmin tmax : nat) (inv_time : option nat) :=
@@ -1380,19 +1006,11 @@ Module TLB.
           get_results_from_events ttbr path tl tmin ntmax inv_time
       end.
 
-    (** Get all the TLB result for a full entry between [tmin] and [tmax]
-        included. Returns [[]] if [tmax < tmin] *)
-    Definition get_result_from_leaf_FE (fe : FE.t)
-      (events : Entry.events) (tmin tmax : nat) : list Result.t :=
-      if decide (tmax < tmin) then [] else
-      get_results_from_events (FE.ttbr fe) (FE.ptes fe) events tmin
-        tmax None.
-
     (** Given the TLB results that correspond to a table entry, compute the TLB
         results obtainable by reading an uncacheable entry starting from the
         input results. Takes the list of [ptes] that could be read for the
         target pte between [tmin] and [tmax]. All those values timestamps should
-        be between [tmin] and [tmax] and no other reads should be missing.*)
+        be between [tmin] and [tmax] and no other reads should be missing. *)
     Fixpoint get_results_from_events_uncacheable_aux (results : list Result.t)
       (ptes : list (bv 64 * nat)) (tmin tmax : nat) (lvl : Level) :
       list Result.t :=
@@ -1420,50 +1038,561 @@ Module TLB.
         else []) ptes tmax
       else [].
 
-    (** Get all uncacheable results reachable from a table entry, between [tmin]
-        and [tmax] included *)
-    Definition get_result_from_table_FE (fe : FE.t)
-        (events : Entry.events) (tmin tmax : nat) :
-        result string (list Result.t) :=
+    (** Compute uncacheable faulting results by reading level-[lvl] PTEs in
+        [table_pn] for [target_pn] on top of the active TLB intervals for
+        [events], propagating unmapped-memory errors. *)
+    Definition get_uncacheable_results_res (ttbr : bv 64) (path : list (bv 64))
+        (events : Entry.events) (table_pn : pn) (lvl : Level) (target_pn : pn)
+        (tmin tmax : nat) : result string (list Result.t) :=
       if decide (tmax < tmin) then mret [] else
-      if child_lvl (FE.lvl fe) is Some lvl then
-        let presults :=
-          get_results_from_events (FE.ttbr fe) (FE.ptes fe) events tmin tmax None
-        in
-        if presults is [] then mret [] else
-        let next_table := FE.next_table fe in
-        let index := vpn_level_index lvl vpn in
-        let next_pte_addr := index_table next_table index in
-        ptes ← Memory.read_all_pte next_pte_addr imem mem tmin tmax;
-        mret $ get_results_from_events_uncacheable_aux presults ptes tmin tmax lvl
-      else mret [].
+      let presults :=
+        get_results_from_events ttbr path events tmin tmax None in
+      if presults is [] then mret [] else
+      let pa := index_table table_pn (vpn_level_index lvl target_pn) in
+      ptes ← Memory.read_all_pte pa imem mem tmin tmax;
+      mret $ get_results_from_events_uncacheable_aux presults ptes tmin tmax lvl.
 
-    (** Get all the [Result.t] that can be obtained from en entry.
-        If it is a leaf entry, then it's from that entry,
-        while if it is a table entry, it's all the uncacheable entries
-        reachable from that table entry *)
-    Definition get_result_from_FE (fe : FE.t) (events : Entry.events)
-        (tmin_ok tmin_unc tmax : nat) : result string (list Result.t) :=
-      if decide $ FE.is_table fe then
-        get_result_from_table_FE fe events tmin_unc tmax
-      else
-        mret $ get_result_from_leaf_FE fe events tmin_ok tmax.
+    (** Non-failing variant of [get_uncacheable_results_res] that treats
+        unmapped table slots as empty result lists. *)
+    Definition get_uncacheable_results (ttbr : bv 64) (path : list (bv 64))
+        (events : Entry.events) (table_pn : pn) (lvl : Level) (target_pn : pn)
+        (tmin tmax : nat) : list Result.t :=
+      match get_uncacheable_results_res ttbr path events
+              table_pn lvl target_pn tmin tmax with
+      | Ok rs => rs
+      | Error _ => []
+      end.
+  End ResultHelpers.
 
-    (** Lookup all entries reachable from TLB or walk-caches that are either
-        global or tagged with [asid]. Does not return level-0 invalid PTEs as
-        they are not reachable from the TLB *)
-    Definition lookup (tmin_ok tmin_unc tmax : nat) (asid : bv 16) :
-        result string (list Result.t) :=
-      for (fe, events) in get_fes (get_global_Ctxts ++ get_asid_Ctxts asid) do
-        get_result_from_FE fe events tmin_ok tmin_unc tmax
+  (** ** Reusable single-stage TLB abstraction *)
+  (** Encapsulates one independent 4-level translation TLB: its VA/IPA-indexed
+      cache ([vatlb]), reverse table-pointer index ([next_table_cache]), active
+      roots with visibility times ([roots]), and whether global leaf entries
+      drop their tag ([has_global]).
+
+      Designed to be instantiated multiple times inside the top-level multi-TLB
+      container [TLB.t], e.g. for Stage-1 EL1&0, future Stage-1 EL2 / EL2&0,
+      and Stage-2 IPA→PA TLBs. *)
+  Module StageTLB.
+    (** A tagged root entry [(tag, val_ttbr, upper)], where [tag] is an ASID
+        (Stage 1) or VMID (Stage 2) and [upper] distinguishes upper vs lower
+        input ranges (always [false] for single-TTBR regimes such as EL2 or
+        Stage 2). *)
+    Definition root := (bv 16 * bv 64 * bool)%type.
+    #[export] Typeclasses Transparent root.
+
+    Record t :=
+      make {
+          vatlb : VATLB.t;
+          (** Map from physical page numbers to cached table entries pointing to them *)
+          next_table_cache : gmap pn (list FE.t);
+          (** Roots active at the end of memory, with their visibility times. *)
+          roots : list (root * nat);
+          (** Whether leaf entries drop their tag when [nG = 0]
+              (true for ASID-tagged Stage-1 regimes such as EL1&0 / EL2&0;
+               false for non-ASID regimes such as EL2 or Stage 2). *)
+          has_global : bool;
+        }.
+
+    #[global] Instance eta : Settable _ :=
+      settable! make <vatlb; next_table_cache; roots; has_global>.
+
+    Definition empty (has_global : bool) (roots : list (root * nat)) : t :=
+      make VATLB.init ∅ roots has_global.
+
+    Notation stage_mon := (stateT t (result string)).
+
+    Section Fill.
+      Context (imem : memoryMap) (mem : Memory.t)
+              (pte_present : gmap pn (list (bv 9))).
+
+      Section FillTime.
+        Context (time : nat).
+
+        (** Ensure an entry is in this sub-TLB at [time], returning true if it
+            was just loaded or re-loaded at [time]. *)
+        Definition fill_entry (entry : FE.t) : stage_mon bool :=
+          events ← mget ((.!! entry) ∘ vatlb);
+          if events is Some l then
+            if l is (Entry.Load, _) :: _ then mret false
+            else
+              msetv ((.!! entry) ∘ vatlb) (Some ((Entry.Load, time) :: l));;
+              mret true
+          else
+            msetv ((.!! entry) ∘ vatlb) (Some [(Entry.Load, time)]);;
+            ( if decide (FE.is_table entry) then
+                mset next_table_cache (alter_default (entry::.) (FE.next_table entry))
+              else mret ());;
+            mret true.
+
+        (** Return a list of newly reachable level-0 entries (and add them) from
+            a list of register contexts [(tag, val_ttbr, upper)]. *)
+        Definition fill_root (active_roots : list root) : stage_mon (list FE.t) :=
+          for (tag, val_ttbr, upper) in active_roots do
+            let lvl0_pn := ttbr_root_table val_ttbr in
+            let indexes := pte_present !!! lvl0_pn in
+            for idx in indexes do
+              let pte_addr := index_table lvl0_pn idx in
+              if Memory.read_word pte_addr imem mem time is Ok memval then
+                if decide (is_table 0%fin memval) then
+                  let entry := FE.make0 upper idx tag val_ttbr memval in
+                  loaded ← fill_entry entry;
+                  if loaded : bool then mret [entry] else mret []
+                else mret []
+              else
+                (* Error for required entries missing are checked by requiring at
+                   least one entry during translation *)
+                mret []
+            end |$> List.concat
+          end |$> List.concat.
+
+        (** Fill all entries reachable from [entry] one level down. Returns all
+            new table entries that need to be explored further. Assumes [entry]
+            is a table entry. *)
+        Definition fill_from_entry (entry : FE.t) : stage_mon (list FE.t) :=
+          guard_or "Fill_from_entry should only take tables" (FE.is_table entry);;
+          let next_pn := FE.next_table entry in
+          let indexes := pte_present !!! next_pn in
+          clvl ← othrow "Filling from level 3 entry" (child_lvl (FE.lvl entry));
+          has_g ← mget has_global;
+          for idx in indexes do
+            let pte_addr := index_table next_pn idx in
+            if Memory.read_word pte_addr imem mem time is Ok memval then
+              if decide (is_tlb_fillable clvl memval) then
+                next_entry ← mlift $ FE.append_gen has_g entry idx memval;
+                loaded ← fill_entry next_entry;
+                if loaded : bool then
+                  if decide (is_table clvl memval)
+                  then mret [next_entry]
+                  else mret []
+                else mret []
+              else mret []
+            else
+              (* Error for required entries missing are checked by requiring at
+                 least one entry during translation *)
+              mret []
+          end |$> List.concat.
+
+        (** Take a list of table entries, fill one level down from all of them,
+            and return the resulting new next-level table entries. *)
+        Definition fill_from_entries_step (entries : list FE.t) :
+            stage_mon (list FE.t) :=
+          for entry in entries do
+            fill_from_entry entry
+          end |$> List.concat.
+
+        (** Fill from a list of table entries all the way down. *)
+        Definition fill_from_entries (entries : list FE.t) : stage_mon () :=
+          entries ← fill_from_entries_step entries;
+          entries ← fill_from_entries_step entries;
+          entries ← fill_from_entries_step entries;
+          (* All entries should have pushed down as there are only 3 levels to
+             push through so this should be terminated *)
+          guard_or' "fill_from_entries messed up" (entries = []).
+
+        (** Fill all entries reachable from a list of roots. *)
+        Definition fill_from_roots (active_roots : list root) : stage_mon () :=
+          entries ← fill_root active_roots;
+          fill_from_entries entries.
+
+        (** Get all active table entries pointing to [page] whose tag is active
+            (so they could reload new child entries when [page] is modified). *)
+        Definition get_relevant_entries (tags : list (bv 16)) (page : pn) :
+            stage_mon (list FE.t) :=
+          relevant_entries ← mget ((.!!!page) ∘ next_table_cache);
+          v ← mget vatlb;
+          relevant_entries
+          |> filter (λ fe, VATLB.is_active v fe ∧ FE.is_active_asid tags fe)
+          |> mret.
+
+        (** Update this sub-TLB for a write to physical page [page] at [time]. *)
+        Definition fill_write (active_roots : list root) (page : pn) :
+            stage_mon () :=
+          let relevant_roots :=
+            filter (λ '(_, val_ttbr, _), ttbr_root_table val_ttbr = page) active_roots
+          in
+          lvl0_entries ← fill_root relevant_roots;
+          let tags := active_roots.*1.*1 |> remove_dups in
+          relevant_entries ← get_relevant_entries tags page;
+          fill_from_entries (lvl0_entries ++ relevant_entries).
+
+        (** Invalidate all entries of this sub-TLB matching [affects] at [time]
+            and immediately reload entries that remain reachable from
+            [active_roots].
+
+            The reloading strategy differs depending on whether [last] is set:
+            for last-level invalidations, parent table entries remain valid so
+            we reload from each affected entry's parent table; for non-last
+            invalidations, the whole chain from level 0 is invalidated so we
+            reload from [active_roots]. *)
+        Definition invalidate_tlbi (active_roots : list root)
+            (tlbi_tid : nat) (last : bool)
+            (affects : FE.t → Prop) `{∀ fe, Decision (affects fe)} :
+            stage_mon () :=
+          (* Rollback can leave entries that have not been loaded yet. *)
+          let invalidate evs :=
+            if evs is [] then [] else (Entry.Tlbi tlbi_tid, time) :: evs
+          in
+          if last then
+            let tags := active_roots.*1.*1 |> remove_dups in
+            entries ← mget (VATLB.collect_fe affects ∘ vatlb);
+            parent_entries ← for entry in entries do
+              let page := FE.cur_table entry in
+              mset vatlb (alter invalidate entry);;
+              get_relevant_entries tags page
+            end |$> List.concat;
+            fill_from_entries parent_entries
+          else
+            let inv_if_affected fe evs :=
+              if decide (affects fe) then invalidate evs else evs
+            in
+            mset vatlb (VATLB.map_fe inv_if_affected);;
+            fill_from_roots active_roots.
+      End FillTime.
+
+      (** Roll back this sub-TLB to just after processing memory event [time]. *)
+      Definition roll_back (time : nat) : stage_mon () :=
+        mset vatlb (VATLB.map_fe (λ _, filter (λ '(_, evtime), evtime ≤ time))).
+    End Fill.
+
+    (** Initialize and populate a sub-TLB at time 0 from its initial roots. *)
+    Definition init (imem : memoryMap) (pte_present : gmap pn (list (bv 9)))
+        (has_global : bool) (init_roots : list (root * nat)) :
+        result string t :=
+      empty has_global init_roots
+      |> fill_from_roots imem [] pte_present 0 init_roots.*1
+      |$> fst.
+
+    (** *** Single-stage TLB lookup *)
+
+    (** Get all global contexts relevant for [vpn] (only leaf levels 1..3). *)
+    Definition global_ctxts (upper : bool) (vpn : pn) : list Ctxt.t :=
+      map (λ lvl, Ctxt.make lvl upper (vpn_prefix lvl vpn) None) [1; 2; 3]%fin.
+
+    (** Get all tag-scoped contexts relevant for [vpn] and [tag]. *)
+    Definition tag_ctxts (upper : bool) (vpn : pn) (tag : bv 16) : list Ctxt.t :=
+      map (λ lvl, Ctxt.make lvl upper (vpn_prefix lvl vpn) (Some tag)) (enum Level).
+
+    (** Get all full entries and events relevant for [(upper, vpn, tag)]. *)
+    Definition lookup_fes (stlb : t) (upper : bool) (vpn : pn) (tag : bv 16) :
+        list (FE.t * Entry.events) :=
+      let ctxts :=
+        if stlb.(has_global) then global_ctxts upper vpn ++ tag_ctxts upper vpn tag
+        else tag_ctxts upper vpn tag in
+      ctxts |> map (VATLB.get_fe stlb.(vatlb)) |> List.concat.
+
+    (** Generic lookup over all matching entries of a sub-TLB, dispatching
+        table entries to [on_table] and leaf entries to [on_leaf]. *)
+    Definition lookup_with {R} (stlb : t) (upper : bool) (vpn : pn) (tag : bv 16)
+        (on_table : FE.t → Level → Entry.events → result string (list R))
+        (on_leaf : FE.t → Entry.events → result string (list R)) :
+        result string (list R) :=
+      for (fe, events) in lookup_fes stlb upper vpn tag do
+        if decide (FE.is_table fe) then
+          if child_lvl (FE.lvl fe) is Some clvl then
+            on_table fe clvl events
+          else mret []
+        else
+          on_leaf fe events
       end |$> List.concat.
 
-  End TLBLookup.
+    (** Standard single-stage lookup returning all cacheable leaf results and
+        all uncacheable faulting results reachable from cached walk entries. *)
+    Definition lookup (tid : nat) (imem : memoryMap) (mem : Memory.t)
+        (stlb : t) (ifetch upper : bool) (vpn : pn) (tag : bv 16)
+        (tmin_ok tmin_unc tmax : nat) : result string (list Result.t) :=
+      lookup_with stlb upper vpn tag
+        (λ fe clvl events,
+          get_uncacheable_results_res tid imem mem ifetch
+            (FE.ttbr fe) (FE.ptes fe) events
+            (FE.next_table fe) clvl vpn tmin_unc tmax)
+        (λ fe events,
+          mret $ get_results_from_events tid ifetch
+            (FE.ttbr fe) (FE.ptes fe) events tmin_ok tmax None).
+  End StageTLB.
+  Export (hints) StageTLB.
+
+  (** ** Multi-TLB container *)
+  (** Top-level per-thread TLB holding independent [StageTLB.t] sub-TLBs
+      together with shared immutable memory metadata ([pte_present]) and
+      architecture configuration ([ets]). Currently holds the Stage-1 EL1&0
+      sub-TLB ([s1]); future Stage-1 regimes (e.g. EL2) and Stage-2 TLBs plug
+      in as additional sub-TLB fields. *)
+  Record t :=
+    make {
+        (** Stage-1 EL1&0 sub-TLB. *)
+        s1 : StageTLB.t;
+
+        (** Map from physical page numbers to the list of 8-byte aligned addresses
+            that are present in memory. This is immutable during execution. *)
+        pte_present : gmap pn (list (bv 9));
+
+        (** ETS level. Cannot be dynamically changed in this model. ETS1 is
+            deprecated by Arm and behaves the same as ETS0 *)
+        ets : N;
+      }.
+
+  #[global] Instance eta : Settable _ :=
+    settable! make <s1; pte_present; ets>.
+
+  (** Compute the [pte_present] field from the initial memory: for each physical
+      page, the list of 8-byte slots of that page (identified by their index in
+      the page) whose 8 bytes are all present in [init].  *)
+  Definition get_pte_present (init : memoryMap) : gmap pn (list (bv 9)) :=
+    (* For each page and each 8-byte slot of that page, count how many of its
+       bytes are in [init]. Since each address is visited once, a slot is fully
+       present exactly when its count reaches 8 *)
+    let counts : gmap pn (gmap (bv 9) N) :=
+      map_fold
+        (λ pa _ acc,
+          (* Physical addresses above 2^48 are not covered by any page number *)
+          if bool_decide (bv_extract 48 pa_unused_bits pa = 0%bv) then
+            partial_alter
+              (λ slots,
+                slots |> default ∅
+                      |> partial_alter
+                           (λ cnt, cnt |> default 0%N |> N.succ |> Some)
+                           (bv_extract 3 9 pa)
+                      |> Some)
+              (pa_to_pn pa) acc
+          else acc)
+        ∅ init
+    in
+    omap
+      (λ slots,
+        let idxs :=
+          map_fold
+            (λ idx cnt acc, if bool_decide (cnt = 8%N) then idx :: acc else acc)
+            [] slots
+        in if idxs is [] then None else Some (reverse idxs))
+      counts.
+
+
+  (** ** TLB filling *)
+
+  (** The TLB filling monad *)
+  Notation tlb_mon := (stateT t (result string)).
+
+  (** Lift a single-stage sub-TLB update on field [proj] into [tlb_mon]. *)
+  Definition run_stage (proj : t → StageTLB.t) {_ : Setter proj}
+      (upd : gmap pn (list (bv 9)) → stateT StageTLB.t (result string) ()) :
+      tlb_mon () :=
+    present ← mget pte_present;
+    stlb ← mget proj;
+    '(nstlb, _) ← mlift $ upd present stlb;
+    msetv proj nstlb.
+
+  Section TLBFill.
+    Context (tid : nat) (imem : memoryMap) (mem : Memory.t).
+
+    (** *** TLB filling for an event *)
+    (** TLB filling at a specific time. All functions assume that the TLB is
+        filled until exactly just before [time]. This means:
+        - No events at [time] or after are recorded
+        - If an entry is already loaded and the current event at [time] doesn't
+          affect it, then it is not explored further *)
+    Section TLBFillTime.
+      Context (time : nat).
+
+      (** Fill all entries reachable from Stage-1 roots at [time]. *)
+      Definition fill_from_roots (asid_roots : list StageTLB.root) : tlb_mon () :=
+        run_stage s1 (λ present, StageTLB.fill_from_roots imem mem present time asid_roots).
+
+      (** Update the TLB for the write that is present at [time] based on the
+          provided context roots (asid, root, upper). This assumes that [write]
+          is indeed the event that happened at [time] *)
+      Definition fill_write (asid_roots : list StageTLB.root)
+          (write : Msg.t) : tlb_mon () :=
+        let addr := Msg.addr write in
+        let page := pa_to_pn addr in
+        guard_or "SCA write across pages"
+          (page = pa_to_pn (addr_addN addr (N.pred (Msg.size write))));;
+        run_stage s1 (λ present, StageTLB.fill_write imem mem present time asid_roots page).
+
+      (** Decide if a full entry is affected by an invalidation by asid *)
+      Definition affects_asid (asid : bv 16) (fe : FE.t) : Prop :=
+        if (FE.asid fe) is Some te_asid then te_asid = asid else False.
+      Instance Decision_affects_asid (asid : bv 16) (fe : FE.t) :
+        Decision (affects_asid asid fe).
+      Proof. unfold_decide. Defined.
+
+      (** Decide if a full entry is affected by an invalidation by va *)
+      Definition affects_va (upper : bool) (vpn : pn) (last : bool)
+          (fe : FE.t) : Prop :=
+        (vpn_prefix (FE.lvl fe) vpn = (FE.va fe))
+        ∧ (if last then is_final (FE.lvl fe) (FE.pte fe) else True)
+        ∧ (upper = FE.upper fe).
+      Instance Decision_affects_va (upper : bool) (vpn : pn) (last : bool)
+                                    (fe : FE.t):
+        Decision (affects_va upper vpn last fe).
+      Proof. unfold_decide. Defined.
+
+      (** Decide if TLBI instruction affects a given Stage-1 full entry *)
+      Definition affects (tlbi : TLBI.t) (fe : FE.t): Prop :=
+        match tlbi with
+        | TLBI.All tid => True
+        | TLBI.Va tid asid upper vpn last =>
+          (FE.asid fe = None ∨ affects_asid asid fe)
+          ∧ affects_va upper vpn last fe
+        | TLBI.Asid tid asid => affects_asid asid fe
+        | TLBI.Vaa tid upper vpn last => affects_va upper vpn last fe
+        end.
+      Instance Decision_affects (tlbi : TLBI.t) (fe : FE.t):
+        Decision (affects tlbi fe).
+      Proof. unfold_decide. Defined.
+
+      (** Updates the TLB for the TLBI that is present at [time] based on the
+          provided context roots (asid, root, upper). This assumes that [tlbi]
+          is indeed the event that happened at [time] and that the current
+          thread is the recipient. *)
+      Definition fill_tlbi (asid_roots : list StageTLB.root)
+          (tlbi : TLBI.t) : tlb_mon () :=
+        run_stage s1 (λ present,
+          StageTLB.invalidate_tlbi imem mem present time asid_roots
+            (TLBI.tid tlbi) (TLBI.last tlbi) (affects tlbi)).
+
+      (** Updates the TLB for the event that is present at [time] based on the
+          provided context roots (asid, root, upper). This assumes that [ev] is
+          indeed the event that happened at [time] *)
+      Definition fill_event (asid_roots : list StageTLB.root)
+          (ev : Ev.t) : tlb_mon () :=
+        match ev with
+        | Ev.Msg msg => fill_write asid_roots msg
+        | Ev.Tlbi tlbi recipient _ =>
+            if decide (tid = recipient) then fill_tlbi asid_roots tlbi else mret ()
+        end.
+    End TLBFillTime.
+
+    (** *** TLB filling top-level *)
+    (** This provides the top-level TLB functions. Whenever a TLB-relevant event
+        happens, the TLB must be updated with these functions.
+
+        In theory given a local event list and a memory history, the TLB value
+        should be the same (except maybe for some entries with empty event
+        lists). In other words the context functions [fill_cse] and
+        [fill_asid_root] should commute with [fill_promise] (as long as the time
+        of the first two is before the end of memory). This fact has not been
+        proven though. *)
+
+    (** Load [tmin..tmax], activating roots after the event at their timestamp.
+        Assumes the TLB is loaded up to [tmin] excluded and [length mem = tmax]. *)
+    Fixpoint fill_from_btw (asid_roots : list (StageTLB.root * nat))
+        (tmin tmax : nat) (mem : Memory.t) : tlb_mon () :=
+      if decide (tmax < tmin) then mret () else
+      if tmax is S ntmax then
+        if mem is ev :: nmem then
+          let active := filter (λ '(_, time), time < tmax) asid_roots in
+          let added := filter (λ '(_, time), time = tmax) asid_roots in
+          fill_from_btw active tmin ntmax nmem;;
+          fill_event tmax active.*1 ev;;
+          fill_from_roots tmax added.*1
+        else mthrow "fill_from_btw: Invalid precondition"
+      else mthrow "fill_from_btw: Invalid precondition".
+
+    (** Load from [time] to the end of memory.
+        Assumes the TLB is loaded up to [time] excluded. *)
+    Definition fill_from (asid_roots : list (StageTLB.root * nat))
+        (time : nat) : tlb_mon () :=
+      fill_from_btw asid_roots time (length mem) mem.
+
+    (** Rolls back to how the TLB was just after processing memory event [time] *)
+    Definition roll_back (time : nat) : tlb_mon () :=
+      run_stage s1 (λ _, StageTLB.roll_back time).
+
+    (** Applies the effect of a CSE to the TLB, with the post-CSE values of
+        TTBRs *)
+    Definition fill_cse (time : nat) (ttbr0 : bv 64) (ttbr1 : option (bv 64)) :
+      tlb_mon () :=
+      (* We have to roll_back the TLB to before the CSE and then reload with the
+         new context. The fact that we are doing a CSE at timestamp [time]
+         proves that none of the entry we are rolling back were actually used
+         po-before the CSE *)
+      roll_back time;;
+      let asid := bv_extract 48 16 ttbr0 in
+      let asid_roots' :=
+        (** If the TTBR1 doesn't exist, we just don't use the upper address
+            space. *)
+        if ttbr1 is Some ttbr1
+        then [(asid, ttbr0, false, time); (asid, ttbr1, true, time)]
+        else [(asid, ttbr0, false, time)]
+      in
+      msetv (StageTLB.roots ∘ s1) asid_roots';;
+      fill_from asid_roots' (S time).
+
+    (** Adds a new root context to the TLB at time [time] (which means that new
+        context is visible after that [time]). This is done by system register
+        writes. *)
+    Definition fill_asid_root (asid_root : StageTLB.root) (time : nat) :
+        tlb_mon () :=
+      (* TLBIs can affect every root, so roll back and refill them together. *)
+      roll_back time;;
+      mset (StageTLB.roots ∘ s1) ((asid_root, time)::.);;
+      fill_from_roots time [asid_root];;
+      roots ← mget (StageTLB.roots ∘ s1);
+      fill_from roots (S time).
+
+    (** Adds a new event at the end of memory. This is called whenever a promise
+        is made. *)
+    Definition fill_promise (ev : Ev.t) : tlb_mon () :=
+      asid_roots ← mget (StageTLB.roots ∘ s1);
+      fill_event (length mem) asid_roots.*1 ev.
+
+  End TLBFill.
+
+
+  (** ** TLB initialisation *)
+
+  (** Get the ETS value from the initial register map *)
+  Definition get_ets (iregs : registerMap) : result string N :=
+    mmfr1 ← othrow "ETS is indicated in the ID_AA64MMFR1_EL1 register value" $
+      reg_lookup ID_AA64MMFR1_EL1 iregs;
+    mmfr1 |> bv_extract 36 4 |> bv_unsigned |> Z.to_N |> mret.
+
+  (** Collect initial Stage-1 EL1&0 roots from [iregs]. If [allow_missing] is
+      true and [TTBR0_EL1] is absent, returns an empty root list. *)
+  Definition init_asid_roots (iregs : registerMap) (allow_missing : bool) :
+      result string (list (StageTLB.root * nat)) :=
+    if reg_lookup TTBR0_EL1 iregs is Some ttbr0 then
+      tcr_val ← othrow "TCR_EL1 is not set" $ reg_lookup TCR_EL1 iregs;
+      guard_or "TCR_EL1.A1 = 1 is not supported" (bv_extract 22 1 tcr_val = 0%bv);;
+      let asid := bv_extract 48 16 ttbr0 in
+      (** If TTBR1_EL1 doesn't exist, we just don't use the upper address space,
+          in the same way that if a PTE is missing we don't load it. If an upper
+          VA is used the model will crash saying there is no entry for that VA. *)
+      if reg_lookup TTBR1_EL1 iregs is Some ttbr1
+      then mret [((asid, ttbr0, false), 0%nat); ((asid, ttbr1, true), 0%nat)]
+      else mret [((asid, ttbr0, false), 0%nat)]
+    else if allow_missing then mret []
+    else mthrow "TTBR0_EL1 not set".
+
+  (** Returns an initial TLB value for an initial state. Assumes Regime_EL10 for
+      now, will need to be updated when supporting multiple regimes *)
+  Definition init (tid : nat) (imem : memoryMap) (iregs : registerMap) :
+      result string t :=
+    asid_roots ← init_asid_roots iregs false;
+    ets ← get_ets iregs;
+    let present := get_pte_present imem in
+    s1 ← StageTLB.init imem present true asid_roots;
+    mret (make s1 present ets).
+
+
+  (** ** TLB lookup *)
+
+  (** Lookup all entries reachable from the Stage-1 sub-TLB or walk-caches that
+      are either global or tagged with [asid]. Does not return level-0 invalid
+      PTEs as they are not reachable from the TLB. *)
+  Definition lookup (tid : nat) (imem : memoryMap) (mem : Memory.t)
+      (tlb : TLB.t) (ifetch upper : bool) (vpn : pn)
+      (tmin_ok tmin_unc tmax : nat) (asid : bv 16) :
+      result string (list Result.t) :=
+    StageTLB.lookup tid imem mem tlb.(s1) ifetch upper vpn asid
+      tmin_ok tmin_unc tmax.
 
 End TLB.
 Export (hints) TLB.
 
 Module VATLB := TLB.VATLB.
+Module StageTLB := TLB.StageTLB.
 
 
 (** * The thread state *)
@@ -2655,36 +2784,35 @@ Section BBM.
     : bool :=
     if time_intervals tmax evs1 evs2 is [] then false else true.
 
-  (** Computes whether two entries in the same context where in conflict before
-      [tmax] included *)
-  Definition is_bbm_violation (tmax : nat)
-    (ctxt : Ctxt.t) (e1 e2 : Entry.t (Ctxt.lvl ctxt))
-    (evs1 evs2 : Entry.events) : result string bool :=
-    let lvl := Ctxt.lvl ctxt in
-    let pte1 := Entry.pte e1 in
-    let pte2 := Entry.pte e2 in
-    if decide $ is_final lvl pte1 then
-      if decide $ is_final lvl pte2 then
-        if negb (attr_idx pte1 =? attr_idx pte2) then
-          mret (time_overlaps tmax evs1 evs2)
-        else if negb (shareability pte1 =? shareability pte2) then
-          mret (time_overlaps tmax evs1 evs2)
-        else if negb (is_contiguous pte1 =? is_contiguous pte2) then
+  (** Checks whether memory contents of two output prefixes differ in any of
+      the given time intervals. *)
+  Definition mem_contents_diff_in (intervals : list (nat * nat)) (lvl : Level)
+      (oa1 oa2 : prefix lvl) : result string bool :=
+    for (tmin, tmax') in intervals do
+      mem_contents_eq_btw tmin tmax' lvl oa1 oa2
+    end |$> List.forallb id |$> negb.
+
+  (** Shared same-level BBM conflict checker parameterized by memory-attribute
+      comparison and the action when two overlapping final descriptors map to
+      different output prefixes. *)
+  Definition is_leaf_bbm_violation (tmax : nat) (lvl : Level)
+      (pte1 pte2 : bv 64) (evs1 evs2 : Entry.events)
+      (attrs_eq : bv 64 → bv 64 → bool)
+      (on_oa_diff : list (nat * nat) → prefix lvl → prefix lvl → result string bool) :
+      result string bool :=
+    if decide (is_final lvl pte1) then
+      if decide (is_final lvl pte2) then
+        if negb (attrs_eq pte1 pte2 &&
+                 (shareability pte1 =? shareability pte2) &&
+                 (is_contiguous pte1 =? is_contiguous pte2)) then
           mret (time_overlaps tmax evs1 evs2)
         else
-        let oa1 := output_prefix lvl pte1 in
-        let oa2 := output_prefix lvl pte2 in
-        if decide (oa1 ≠ oa2) then
-          let intervals := time_intervals tmax evs1 evs2 in
-          if intervals is [] then mret false
-          else
-            if decide $ allow_write lvl pte1 then mret true
-            else if decide $ allow_write lvl pte2 then mret true
-            else
-            for (tmin, tmax) in intervals do
-              mem_contents_eq_btw tmin tmax lvl oa1 oa2
-            end |$> List.forallb id |$> negb
-        else mret false
+          let oa1 := output_prefix lvl pte1 in
+          let oa2 := output_prefix lvl pte2 in
+          if decide (oa1 ≠ oa2) then
+            let intervals := time_intervals tmax evs1 evs2 in
+            if intervals is [] then mret false else on_oa_diff intervals oa1 oa2
+          else mret false
       else mret (time_overlaps tmax evs1 evs2)
     else mret (bool_decide (is_final lvl pte2) && time_overlaps tmax evs1 evs2).
 
@@ -2737,48 +2865,82 @@ Section BBM.
         if (b : bool) then for_all_pairs f tl else mret false
     end.
 
-  (** Check the TLB for BBM violations, returns true if there is one *)
-  Definition check_tlb (tlb : TLB.t) : result string bool :=
-    let vatlb := tlb.(vatlb) in
+  (** Check one context bucket for same-level pair conflicts and cross-context
+      conflicts (parent block, global ancestor, global descendant). *)
+  Definition check_bbm_bucket {E} (entries : list (E * Entry.events))
+      (is_pair_viol : E → E → Entry.events → Entry.events → result string bool)
+      (entry_final : E → bool)
+      (parent_block global_conflict global_child_conflict : Entry.events → Prop)
+      `{∀ evs, Decision (parent_block evs)}
+      `{∀ evs, Decision (global_conflict evs)}
+      `{∀ evs, Decision (global_child_conflict evs)} : result string bool :=
+    if entries is [] then mret false else
+    no_pair ←@{result string}
+      for_all_pairs (λ '(e1, evs1) '(e2, evs2), is_pair_viol e1 e2 evs1 evs2 |$> negb)
+        entries;
+    let cross :=
+      bool_decide (∃ '(e, evs) ∈ entries,
+          global_conflict evs ∨
+          (entry_final e = true ∧ (parent_block evs ∨ global_child_conflict evs))) in
+    mret (negb no_pair || cross).
+
+  (** Check a [VATLB.t] for BBM violations, parameterized by whether global
+      entries exist ([has_global]), memory-attribute equality ([attrs_eq]),
+      and write-permission check ([can_write]). *)
+  Definition check_vatlb_with
+      (has_global : bool)
+      (attrs_eq : bv 64 → bv 64 → bool)
+      (can_write : Level → bv 64 → bool)
+      (vatlb : VATLB.t) : result string bool :=
     let tmax := length mem in
     let ebc := VATLB.entries_by_ctxt vatlb in
-    let gdesc := global_descendants ebc in
+    let gdesc := if has_global then global_descendants ebc else hvec_func (λ _, ∅) in
+    let is_pair_viol (ctxt : Ctxt.t) (e1 e2 : Entry.t (Ctxt.lvl ctxt))
+        (evs1 evs2 : Entry.events) : result string bool :=
+      let lvl := Ctxt.lvl ctxt in
+      let pte1 := Entry.pte e1 in
+      let pte2 := Entry.pte e2 in
+      is_leaf_bbm_violation tmax lvl pte1 pte2 evs1 evs2 attrs_eq
+        (λ intervals oa1 oa2,
+          if can_write lvl pte1 || can_write lvl pte2 then mret true
+          else mem_contents_diff_in intervals lvl oa1 oa2) in
     for existT ctxt entries in ebc do
       let lvl := Ctxt.lvl ctxt in
       let asid := Ctxt.asid ctxt in
-      if entries is [] then mret false else
-      (* All pairs of entries in the same context *)
-      no_pair_violation ←@{result string}
-        for_all_pairs (λ '(e1, evs1) '(e2, evs2),
-            is_bbm_violation tmax ctxt e1 e2 evs1 evs2 |$> negb)
-          entries;
-      (* Block entries in parent contexts, active at the same time as [evs] *)
-      let parent_block (evs : Entry.events) : Prop :=
-        ∃ plvl : Level, plvl < lvl ∧
+      check_bbm_bucket entries
+        (is_pair_viol ctxt)
+        (λ e, bool_decide (is_final lvl (Entry.pte e)))
+        (λ evs, ∃ plvl : Level, plvl < lvl ∧
           ∃ '(pe, pevs) ∈ VATLB.get (ctxt_parent ctxt plvl asid) vatlb,
-            is_final plvl (Entry.pte pe) ∧ time_overlaps tmax evs pevs = true in
-      (* Any entry in the corresponding global context and its parents, active
-         at the same time as [evs] *)
-      let global_conflict (evs : Entry.events) : Prop :=
-        is_Some asid ∧
-        ∃ glvl: Level, glvl ≤ lvl ∧
-          ∃ '(ge, gevs) ∈ VATLB.get (ctxt_parent ctxt glvl None) vatlb,
-            time_overlaps tmax evs gevs = true in
-      (* Any global entry in a later level context below this one, active at
-         the same time as [evs] *)
-      let global_child_conflict (evs : Entry.events) : Prop :=
-        is_Some asid ∧
-        ∃ '(ge, gevs) ∈ gdesc_get (ctxt_parent ctxt lvl None) gdesc,
-          time_overlaps tmax evs gevs = true in
-      (* For both table and final entries, check for a global entry at the same
-         level or any ancestor level. Run the other two checks only for final entries. *)
-      let cross_ctxt_conflict :=
-        bool_decide (∃ '(e, evs) ∈ entries,
-            global_conflict evs ∨
-            (is_final lvl (Entry.pte e) ∧
-             (parent_block evs ∨ global_child_conflict evs))) in
-      mret (negb no_pair_violation || cross_ctxt_conflict)
+            is_final plvl (Entry.pte pe) ∧ time_overlaps tmax evs pevs = true)
+        (λ evs, has_global = true ∧ is_Some asid ∧
+          ∃ glvl : Level, glvl ≤ lvl ∧
+            ∃ '(ge, gevs) ∈ VATLB.get (ctxt_parent ctxt glvl None) vatlb,
+              time_overlaps tmax evs gevs = true)
+        (λ evs, has_global = true ∧ is_Some asid ∧
+          ∃ '(ge, gevs) ∈ gdesc_get (ctxt_parent ctxt lvl None) gdesc,
+            time_overlaps tmax evs gevs = true)
     end |$> List.existsb id.
+
+  (** Check a single-stage sub-TLB for BBM violations. *)
+  Definition check_stage_tlb
+      (attrs_eq : bv 64 → bv 64 → bool)
+      (can_write : Level → bv 64 → bool)
+      (stlb : StageTLB.t) : result string bool :=
+    check_vatlb_with stlb.(StageTLB.has_global) attrs_eq can_write
+      stlb.(StageTLB.vatlb).
+
+  (** Check a Stage-1 sub-TLB for BBM violations. *)
+  Definition check_s1_stage_tlb (stlb : StageTLB.t) : result string bool :=
+    check_stage_tlb
+      (λ p1 p2, attr_idx p1 =? attr_idx p2)
+      (λ lvl pte, bool_decide (allow_write lvl pte))
+      stlb.
+
+  (** Check the multi-TLB container for BBM violations, returning true if there
+      is one. *)
+  Definition check_tlb (tlb : TLB.t) : result string bool :=
+    check_s1_stage_tlb tlb.(TLB.s1).
 
 End BBM.
 
