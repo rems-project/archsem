@@ -36,12 +36,14 @@ DIRS+=ArchSemRiscV
 DIRS+=ArchSemX86
 DIRS+=Extraction
 DIRS+=cli
+DIRS+=etc
+DIRS+=config
 
 TARFILES=$(DIRS)
-TARFILES+=dune-project Makefile LICENSE
+TARFILES+=dune dune-project Makefile LICENSE
 TARFILES+=$(wildcard *.md)
 TARFILES+=$(wildcard *.opam)
-TARFILES+=$(wildcard *.opam.template)
+TARFILES+=$(wildcard *.opam.locked)
 
 $(TARBALL): $(TARFILES)
 	$(GIT_ARCHIVE) -o $@ --prefix=$(PREFIX)/ HEAD $^

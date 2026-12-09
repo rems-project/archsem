@@ -1,18 +1,26 @@
 ## Building
 
+### External dependencies
+
+First you need CMake and Z3 using your regular package manager
+(e.g. `pacman -Sy cmake z3`)
+
+If you want to run tests using the default setup, you also need Clang and not
+just GCC to assemble tests (e.g. `pacman -Sy clang`).
+
 ### Opam
 
 All dependencies install instruction assume you can use `opam`. If needed,
 instructions are available here: https://opam.ocaml.org/doc/Install.html.
 
-`opam < 2.4` has a bug that might make those instructions not work, in which
-case you'll need to install dependencies by hand following the lock files.
+`opam < 2.4` has a bug that might make those instructions not work by missing
+some dependencies, in which case you'll need to install the missing dependencies
+by hand following the lock files.
 
 You need to add the Rocq opam repository for some of the dependencies:
 ```
 opam repo add rocq-released --set-default https://rocq-prover.org/opam/released
 ```
-
 
 ### Lock files dependencies
 
@@ -36,12 +44,20 @@ and `--with-doc` for documentation.
 
 ### Building
 
-`dune build`: This build all the Rocq code and also build a fake ocaml library just to smoke test that the extraction is working.
+`dune build`: This build all the Rocq code and the OCaml CLI.
 
-`dune runtests`: To run tests on sequential and promising models we have.
-Axiomatic model do not run (yet). Also runs ocaml unit test and CLI tests.
+`dune runtests`: To run all tests including Rocq litmus test, Ocaml unit tests
+and CLI tests.
 
-The `Makefile`: just calls dune directly.
+The `Makefile`: just calls dune directly for most things but can provide some
+aliases:
+
+- `make doc-site` make a documentation site in `_site`
+- `make serve-doc-site` serves it on localhost (at port 8000 by default). This
+  need python
+- `make tarball` makes a tarball
+- `make headers` synchronize all LICENCE headers with `etc/header` which should
+  be the same as `LICENCE`
 
 ## Installing with opam
 
