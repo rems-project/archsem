@@ -54,9 +54,10 @@ Import (hints) UMPromising.
     mixed-size support on top of the ArchSem interface.
 
     This model supports EL0, EL1, and EL2 with single-stage translation in the
-    EL1&0, EL2, and EL2&0 (VHE) regimes. Translation configuration is hard-coded
-    to be VMSA-64 with 4KB granule and 48 bits in and out. The model is
-    parametric on the ETS level.
+    EL1&0, EL2, and EL2&0 (VHE) regimes as well as Stage-2-only and two-stage
+    (Stage 1 + Stage 2) translation in the EL1&0 regime. Translation
+    configuration is hard-coded to be VMSA-64 with 4KB granule and 48 bits in
+    and out. The model is parametric on the ETS level.
 
 
     In addition we assume:
@@ -93,11 +94,20 @@ Definition pn_to_pa (p : pn) : address :=
 (** * Memory *)
 
 Module TLBI.
+  Inductive Stage :=
+  | S1
+  | S12.
+
+  #[global] Instance Stage_dec : EqDecision Stage.
+  Proof. solve_decision. Defined.
+
   Inductive t :=
   | All (regime : Regime) (tid : nat)
-  | Asid (regime : Regime) (tid : nat) (asid : bv 16)
-  | Va (regime : Regime) (tid : nat) (asid : bv 16) (upper : bool) (vpn : pn) (last : bool)
-  | Vaa (regime : Regime) (tid : nat) (upper : bool) (vpn : pn) (last : bool).
+  | Vmall (stg : Stage) (tid : nat) (vmid : bv 16)
+  | Asid (regime : Regime) (tid : nat) (vmid : bv 16) (asid : bv 16)
+  | Va (regime : Regime) (tid : nat) (vmid : bv 16) (asid : bv 16) (upper : bool) (vpn : pn) (last : bool)
+  | Vaa (regime : Regime) (tid : nat) (vmid : bv 16) (upper : bool) (vpn : pn) (last : bool)
+  | Ipa (tid : nat) (vmid : bv 16) (ipn : pn) (last : bool).
 
   #[global] Instance dec : EqDecision t.
   solve_decision.
@@ -106,25 +116,31 @@ Module TLBI.
   Definition regime (tlbi : t) : Regime :=
     match tlbi with
     | All r _ => r
-    | Asid r _ _ => r
-    | Va r _ _ _ _ _ => r
-    | Vaa r _ _ _ _ => r
+    | Vmall _ _ _ => Regime_EL10
+    | Asid r _ _ _ => r
+    | Va r _ _ _ _ _ _ => r
+    | Vaa r _ _ _ _ _ => r
+    | Ipa _ _ _ _ => Regime_EL10
     end.
 
   Definition tid (tlbi : t) : nat :=
     match tlbi with
     | All _ tid => tid
-    | Asid _ tid _ => tid
-    | Va _ tid _ _ _ _ => tid
-    | Vaa _ tid _ _ _ => tid
+    | Vmall _ tid _ => tid
+    | Asid _ tid _ _ => tid
+    | Va _ tid _ _ _ _ _ => tid
+    | Vaa _ tid _ _ _ _ => tid
+    | Ipa tid _ _ _ => tid
     end.
 
   Definition asid_opt (tlbi : t) : option (bv 16) :=
     match tlbi with
     | All _ _ => None
-    | Asid _ _ asid => Some asid
-    | Va _ _ asid _ _ _ => Some asid
-    | Vaa _ _ _ _ _ => None
+    | Vmall _ _ _ => None
+    | Asid _ _ _ asid => Some asid
+    | Va _ _ _ asid _ _ _ => Some asid
+    | Vaa _ _ _ _ _ _ => None
+    | Ipa _ _ _ _ => None
     end.
 
   Definition asid (tlbi : t) : bv 16 :=
@@ -133,9 +149,11 @@ Module TLBI.
   Definition vpn_opt (tlbi : t) : option pn :=
     match tlbi with
     | All _ _ => None
-    | Asid _ _ _ => None
-    | Va _ _ _ _ vpn _ => Some vpn
-    | Vaa _ _ _ vpn _ => Some vpn
+    | Vmall _ _ _ => None
+    | Asid _ _ _ _ => None
+    | Va _ _ _ _ _ vpn _ => Some vpn
+    | Vaa _ _ _ _ vpn _ => Some vpn
+    | Ipa _ _ _ _ => None
     end.
 
   Definition vpn (tlbi : t) : pn := default 0%bv (vpn_opt tlbi).
@@ -143,9 +161,11 @@ Module TLBI.
   Definition last_opt (tlbi : t) : option bool :=
     match tlbi with
     | All _ _ => None
-    | Asid _ _ _ => None
-    | Va _ _ _ _ _ last => Some last
-    | Vaa _ _ _ _ last => Some last
+    | Vmall _ _ _ => None
+    | Asid _ _ _ _ => None
+    | Va _ _ _ _ _ _ last => Some last
+    | Vaa _ _ _ _ _ last => Some last
+    | Ipa _ _ _ last => Some last
     end.
 
   Definition last (tlbi : t) : bool :=
@@ -154,9 +174,11 @@ Module TLBI.
   Definition upper_opt (tlbi : t) : option bool :=
     match tlbi with
     | All _ _ => None
-    | Asid _ _ _ => None
-    | Va _ _ _ upper _ _ => Some upper
-    | Vaa _ _ upper _ _ => Some upper
+    | Vmall _ _ _ => None
+    | Asid _ _ _ _ => None
+    | Va _ _ _ _ upper _ _ => Some upper
+    | Vaa _ _ _ upper _ _ => Some upper
+    | Ipa _ _ _ _ => None
     end.
 End TLBI.
 
@@ -352,6 +374,7 @@ Definition strict_regs : gset reg :=
        FAR_EL1;
        FAR_EL2;
        FAR_EL3;
+       HPFAR_EL2;
        PAR_EL1;
        SPSR_EL1;
        SPSR_EL2;
@@ -609,6 +632,66 @@ Definition output_prefix (lvl : Level) (pte : bv 64) : prefix lvl :=
 (** If the pte is a table entry (check with is_table), then give the page number
     of the next table *)
 Definition next_table (pte : bv 64) : pn := bv_extract 12 36 pte.
+
+(** Stage-2 leaf permission helpers: S2AP[0] (bit 6) = read, S2AP[1] (bit 7) = write. *)
+Definition s2_allow_read (e : bv 64) : Prop :=
+  (bv_extract 6 1 e) = 1%bv.
+Instance Decision_s2_allow_read (e : bv 64) : Decision (s2_allow_read e).
+Proof. unfold_decide. Defined.
+
+Definition s2_allow_write (e : bv 64) : Prop :=
+  (bv_extract 7 1 e) = 1%bv.
+Instance Decision_s2_allow_write (e : bv 64) : Decision (s2_allow_write e).
+Proof. unfold_decide. Defined.
+
+(** Stage-2 MemAttr field (bits 5:2) from a block/page descriptor. *)
+Definition s2_mem_attr (e : bv 64) : bv 4 := bv_extract 2 4 e.
+
+(** Stage-1 descriptor permission check matching sail-tiny-arm's [check_permission]
+    for [Regime_EL10]. *)
+Definition s1_pte_permits (lvl : Level) (e : bv 64) (accdesc : AccessDescriptor) : bool :=
+  let at_el0 := accdesc.(AccessDescriptor_el) =? (0%bv : bv 2) in
+  let tbl := bool_decide (is_table lvl e) in
+  if accdesc.(AccessDescriptor_acctype) =? AccessType_IFETCH then
+    let bit := (if tbl then (if at_el0 then 60 else 59) else (if at_el0 then 54 else 53))%N in
+    bv_extract bit 1 e =? 0%bv
+  else
+    let ok_w := negb accdesc.(AccessDescriptor_write) ||
+                (bv_extract (if tbl then 62 else 7)%N 1 e =? 0%bv) in
+    let ok_u := negb at_el0 ||
+                (bv_extract (if tbl then 61 else 6)%N 1 e =? (if tbl then 0%bv else 1%bv)) in
+    ok_w && ok_u.
+
+(** Compute the 48-bit output address (zero-extended to 56 bits) of a leaf
+    descriptor at [lvl] for a 48-bit input address [ia]. *)
+Definition leaf_output_addr (lvl : Level) (pte : bv 64) (ia : bv 48) : address :=
+  pa_prefix_offset lvl (output_prefix lvl pte) (bv_extract 0 (offset_bits lvl) ia).
+
+(** Compute the 36-bit output page number of a leaf descriptor for an input page
+    number [ipn]. *)
+Definition leaf_output_pn (lvl : Level) (pte : bv 64) (ipn : pn) : pn :=
+  pa_to_pn (leaf_output_addr lvl pte (bv_concat 48 ipn (bv_0 12))).
+
+(** Check whether a Stage-2 IPA prefix at [s2_lvl] matches at least one output
+    IPA page produced by a Stage-1 leaf descriptor [s1_pte] at [s1_lvl]. *)
+Definition s2_prefix_matches_s1_leaf (s1_lvl : Level) (s1_pte : bv 64)
+    (s2_lvl : Level) (s2_pre : prefix s2_lvl) : bool :=
+  let s1_pre := output_prefix s1_lvl s1_pte in
+  let p1 := prefix_bits s1_lvl in
+  let p2 := prefix_bits s2_lvl in
+  if decide (p2 ≤ p1)%N then
+    bv_extract (p1 - p2) p2 s1_pre =? s2_pre
+  else
+    bv_extract (p2 - p1) p1 s2_pre =? s1_pre.
+
+(** For a Stage-1 leaf at [s1_lvl] and a Stage-2 child level [clvl], return the
+    unique level-[clvl] index fixed by the Stage-1 output address if
+    [clvl ≤ s1_lvl], or [None] when Stage-2 is finer than the Stage-1 block. *)
+Definition s1_leaf_child_s2_idx (s1_lvl : Level) (s1_pte : bv 64)
+    (clvl : Level) : option (bv 9) :=
+  if decide (clvl ≤ s1_lvl) then
+    Some (bv_extract (prefix_bits s1_lvl - prefix_bits clvl) 9 (output_prefix s1_lvl s1_pte))
+  else None.
 
 
 (** ** Translation register root helpers *)
@@ -944,33 +1027,36 @@ Module TLB.
   Module Result.
     Record t :=
       make {
-          ttbr : bv 64;
+          s1_root : option (bv 64);
+          s2_roots : list (bv 64);
           path : list (bv 64);
           tstart : nat; (* First timestamp that could see this entry without a fault *)
           tend : nat; (* Last timestamp that could see this entry *)
-          inv_time : option nat (* If other-thread TLBI, time of the that TLBI *)
+          inv_time : option nat (* If other-thread TLBI, time of that TLBI *)
         }.
 
     (** *** Result merging *)
-
-    (** Merge results with the same leaf PTE, the same non-address bits in
-        every table PTE, and the same [tend] and [inv_time]. The merged result
-        keeps the first root and path and the earliest [tstart].
-
-        Hides candidate executions that differ only in walk addresses or a
-        later [tstart]. *)
 
     (** The bits of a table PTE that are not the next-level table address *)
     Definition table_attrs (pte : bv 64) : bv 12 * bv 16 :=
       (bv_extract 0 12 pte, bv_extract 48 16 pte).
 
-    (** Decide if result [r] can be merged into result [r'] *)
+    (** Decide if result [r] can be merged into result [r'].
+        For Stage-1-only results ([s2_roots = []]), merges results with the same
+        leaf PTE and same non-address table attributes (preserving Stage-1
+        behavior). For Stage-2 / two-stage results, merges results with identical
+        flattened PTE paths, [tend], and [inv_time]. *)
     Definition mergeable (r' r : t) : Prop :=
-      last r'.(path) = last r.(path)
-      ∧ map table_attrs (removelast r'.(path))
-        = map table_attrs (removelast r.(path))
-      ∧ r'.(tend) = r.(tend)
-      ∧ r'.(inv_time) = r.(inv_time).
+      r'.(tend) = r.(tend)
+      ∧ r'.(inv_time) = r.(inv_time)
+      ∧ if decide (r'.(s2_roots) = [] ∧ r.(s2_roots) = []) then
+          last r'.(path) = last r.(path)
+          ∧ map table_attrs (removelast r'.(path))
+            = map table_attrs (removelast r.(path))
+        else
+          r'.(s1_root) = r.(s1_root)
+          ∧ r'.(s2_roots) = r.(s2_roots)
+          ∧ r'.(path) = r.(path).
     #[export] Instance Decision_mergeable r' r : Decision (mergeable r' r).
     Proof. unfold_decide. Defined.
 
@@ -995,26 +1081,27 @@ Module TLB.
 
     (** Get all TLB results for the given entry parameters and list of events
         that are between [tmin] and [tmax] included. *)
-    Fixpoint get_results_from_events (ttbr : bv 64) (path : list (bv 64))
+    Fixpoint get_results_from_events (s1_root : option (bv 64))
+        (s2_roots : list (bv 64)) (path : list (bv 64))
         (events : Entry.events) (tmin tmax : nat) (inv_time : option nat) :=
       if decide (tmax < tmin) then [] else
       match events with
       | [] => []
       | (Entry.Load, tload) :: tl =>
           if decide (tmax < tload) then
-            get_results_from_events ttbr path tl tmin tmax inv_time
+            get_results_from_events s1_root s2_roots path tl tmin tmax inv_time
           else
             if decide (tload < tmin) then
-              [Result.make ttbr path tmin tmax inv_time]
+              [Result.make s1_root s2_roots path tmin tmax inv_time]
             else
               let normal '() :=
-                  Result.make ttbr path tload tmax inv_time ::
-                    get_results_from_events ttbr path tl tmin tmax inv_time
+                  Result.make s1_root s2_roots path tload tmax inv_time ::
+                    get_results_from_events s1_root s2_roots path tl tmin tmax inv_time
               in
               if tl is (Entry.Tlbi tidt, ttlbi) :: tl' then
                 if decide (tload = ttlbi ∧ (ifetch ∨ tidt = tid)) then
                   (* Merge the current range and the next *)
-                  get_results_from_events ttbr path tl' tmin tmax inv_time
+                  get_results_from_events s1_root s2_roots path tl' tmin tmax inv_time
                 else normal ()
               else normal ()
       | (Entry.Tlbi tidt, ttlbi) :: tl =>
@@ -1022,7 +1109,7 @@ Module TLB.
             if decide (ifetch ∨ tidt = tid) then inv_time else Some ttlbi
           in
           let ntmax := min tmax (Nat.pred ttlbi) in
-          get_results_from_events ttbr path tl tmin ntmax inv_time
+          get_results_from_events s1_root s2_roots path tl tmin ntmax inv_time
       end.
 
     (** Given the TLB results that correspond to a table entry, compute the TLB
@@ -1060,12 +1147,13 @@ Module TLB.
     (** Compute uncacheable faulting results by reading level-[lvl] PTEs in
         [table_pn] for [target_pn] on top of the active TLB intervals for
         [events], propagating unmapped-memory errors. *)
-    Definition get_uncacheable_results_res (ttbr : bv 64) (path : list (bv 64))
+    Definition get_uncacheable_results_res (s1_root : option (bv 64))
+        (s2_roots path : list (bv 64))
         (events : Entry.events) (table_pn : pn) (lvl : Level) (target_pn : pn)
         (tmin tmax : nat) : result string (list Result.t) :=
       if decide (tmax < tmin) then mret [] else
       let presults :=
-        get_results_from_events ttbr path events tmin tmax None in
+        get_results_from_events s1_root s2_roots path events tmin tmax None in
       if presults is [] then mret [] else
       let pa := index_table table_pn (vpn_level_index lvl target_pn) in
       ptes ← Memory.read_all_pte pa imem mem tmin tmax;
@@ -1073,10 +1161,11 @@ Module TLB.
 
     (** Non-failing variant of [get_uncacheable_results_res] that treats
         unmapped table slots as empty result lists. *)
-    Definition get_uncacheable_results (ttbr : bv 64) (path : list (bv 64))
+    Definition get_uncacheable_results (s1_root : option (bv 64))
+        (s2_roots path : list (bv 64))
         (events : Entry.events) (table_pn : pn) (lvl : Level) (target_pn : pn)
         (tmin tmax : nat) : list Result.t :=
-      match get_uncacheable_results_res ttbr path events
+      match get_uncacheable_results_res s1_root s2_roots path events
               table_pn lvl target_pn tmin tmax with
       | Ok rs => rs
       | Error _ => []
@@ -1315,31 +1404,217 @@ Module TLB.
           on_leaf fe events
       end |$> List.concat.
 
-    (** Standard single-stage lookup returning all cacheable leaf results and
-        all uncacheable faulting results reachable from cached walk entries. *)
+    (** Standard Stage-1 single-stage lookup returning all cacheable leaf
+        results and all uncacheable faulting results reachable from cached walk
+        entries. *)
     Definition lookup (tid : nat) (imem : memoryMap) (mem : Memory.t)
         (stlb : t) (ifetch upper : bool) (vpn : pn) (tag : bv 16)
         (tmin_ok tmin_unc tmax : nat) : result string (list Result.t) :=
       lookup_with stlb upper vpn tag
         (λ fe clvl events,
           get_uncacheable_results_res tid imem mem ifetch
-            (FE.ttbr fe) (FE.ptes fe) events
+            (Some (FE.ttbr fe)) [] (FE.ptes fe) events
             (FE.next_table fe) clvl vpn tmin_unc tmax)
         (λ fe events,
           mret $ get_results_from_events tid ifetch
-            (FE.ttbr fe) (FE.ptes fe) events tmin_ok tmax None).
+            (Some (FE.ttbr fe)) [] (FE.ptes fe) events tmin_ok tmax None).
+
+    (** Stage-2 lookup over a Stage-2 [StageTLB.t], handling uncacheable
+        Stage-2 faults on cached table entries and delegating matching leaves
+        to [on_leaf]. Used both for Stage-2-only translation and for Stage-1
+        level-0 root-table walks in two-stage translation. *)
+    Definition lookup_s2_with (tid : nat) (imem : memoryMap) (mem : Memory.t)
+        (stlb : t) (ifetch : bool) (s1_root : option (bv 64)) (vmid : bv 16)
+        (ipn : pn) (tmin_unc tmax : nat)
+        (on_leaf : FE.t → Entry.events → list Result.t) : list Result.t :=
+      lookup_fes stlb false ipn vmid
+      |> map (λ '(fe2, events),
+          if decide (FE.is_table fe2) then
+            if child_lvl (FE.lvl fe2) is Some clvl then
+              get_uncacheable_results tid imem mem ifetch
+                s1_root [FE.ttbr fe2] (FE.ptes fe2)
+                events (FE.next_table fe2) clvl ipn tmin_unc tmax
+            else []
+          else on_leaf fe2 events)
+      |> List.concat.
+
+    (** Standard Stage-2-only lookup for [ipn] under [vmid]. *)
+    Definition lookup_s2 (tid : nat) (imem : memoryMap) (mem : Memory.t)
+        (stlb : t) (ifetch : bool) (vmid : bv 16) (ipn : pn)
+        (tmin_ok tmin_unc tmax : nat) : list Result.t :=
+      lookup_s2_with tid imem mem stlb ifetch None vmid ipn tmin_unc tmax
+        (λ fe2 events,
+          get_results_from_events tid ifetch None [FE.ttbr fe2] (FE.ptes fe2)
+            events tmin_ok tmax None).
   End StageTLB.
   Export (hints) StageTLB.
 
+  (** ** Unified combined Stage-1+2 TLB ([s1] in VMStage2) *)
+  Module S1Key.
+    Definition ND (lvl : Level) := (bv 16 * NDCtxt.t lvl)%type.
+    #[export] Typeclasses Transparent ND.
+    Definition t := { lvl : Level & ND lvl }.
+    #[export] Typeclasses Transparent t.
+    Definition make (lvl : Level) (upper : bool) (vmid : bv 16)
+        (asid : option (bv 16)) (vap : prefix lvl) : t :=
+      existT lvl (vmid, NDCtxt.make upper vap asid).
+    Definition of_ctxt (vmid : bv 16) (ctxt : Ctxt.t) : t :=
+      existT (Ctxt.lvl ctxt) (vmid, Ctxt.nd ctxt).
+    Definition lvl : t → Level := projT1.
+    #[export] Typeclasses Transparent lvl.
+    Definition nd_key (k : t) : ND (lvl k) := projT2 k.
+    Definition vmid (k : t) : bv 16 := (nd_key k).1.
+    Definition nd (k : t) : NDCtxt.t (lvl k) := (nd_key k).2.
+    Definition upper (k : t) : bool := NDCtxt.upper (nd k).
+    Definition vap (k : t) : prefix (lvl k) := NDCtxt.va (nd k).
+    Definition asid (k : t) : option (bv 16) := NDCtxt.asid (nd k).
+    Definition to_ctxt (k : t) : Ctxt.t := existT (lvl k) (nd k).
+  End S1Key.
+  Export (hints) S1Key.
+
+  Module CombEntry.
+    Record t :=
+      make {
+          val_ttbr : bv 64;
+          steps : list (FE.t * bv 64);
+          tail_s2 : option FE.t;
+        }.
+
+    #[global] Instance eq_dec : EqDecision t.
+    Proof. solve_decision. Defined.
+
+    Definition pte (e : t) : bv 64 := default 0%bv (snd <$> last e.(steps)).
+  End CombEntry.
+  Export (hints) CombEntry.
+
+  Module CombFE.
+    Definition t := (S1Key.t * CombEntry.t)%type.
+    #[export] Typeclasses Transparent t.
+    Definition lvl (fe : t) : Level := S1Key.lvl fe.1.
+    #[export] Typeclasses Transparent lvl.
+    Definition upper (fe : t) : bool := S1Key.upper fe.1.
+    Definition vmid (fe : t) : bv 16 := S1Key.vmid fe.1.
+    Definition asid (fe : t) : option (bv 16) := S1Key.asid fe.1.
+    Definition vap (fe : t) : prefix (lvl fe) := S1Key.vap fe.1.
+    Definition ttbr (fe : t) : bv 64 := fe.2.(CombEntry.val_ttbr).
+    Definition steps (fe : t) : list (FE.t * bv 64) := fe.2.(CombEntry.steps).
+    Definition tail_s2 (fe : t) : option FE.t := fe.2.(CombEntry.tail_s2).
+    Definition pte (fe : t) : bv 64 := CombEntry.pte fe.2.
+
+    Definition is_s1_leaf (fe : t) : Prop := is_accessible_final (lvl fe) (pte fe).
+    #[export] Typeclasses Transparent is_s1_leaf.
+    Definition is_s1_table (fe : t) : Prop := is_table (lvl fe) (pte fe).
+    #[export] Typeclasses Transparent is_s1_table.
+
+    Definition is_active_asid (asids : list (bv 16)) (fe : t) : Prop :=
+      if asid fe is Some a then a ∈ asids else False.
+    #[export] Instance Decision_is_active_asid asids fe : Decision (is_active_asid asids fe).
+    Proof. unfold_decide. Defined.
+
+    Definition is_active_asid_or_global (asids : list (bv 16)) (fe : t) : Prop :=
+      if asid fe is Some a then a ∈ asids else True.
+    #[export] Instance Decision_is_active_asid_or_global asids fe :
+        Decision (is_active_asid_or_global asids fe).
+    Proof. unfold_decide. Defined.
+
+    Definition steps_permit (accdesc : AccessDescriptor) (st : list (FE.t * bv 64)) : bool :=
+      forallb (λ '(lvl, (_, pte)), s1_pte_permits lvl pte accdesc) (zip (enum Level) st).
+
+    Definition flatten_steps (fe : t) : list (bv 64) * list (bv 64) :=
+      (map (λ '(fe2, _), FE.ttbr fe2) (steps fe),
+       List.concat (map (λ '(fe2, pte1), FE.ptes fe2 ++ [pte1]) (steps fe))).
+
+    Definition make0 (upper : bool) (vmid asid : bv 16) (idx : prefix 0%fin)
+        (val_ttbr : bv 64) (fe2 : FE.t) (pte1 : bv 64) : t :=
+      (S1Key.make 0%fin upper vmid (Some asid) idx,
+       CombEntry.make val_ttbr [(fe2, pte1)] None).
+
+    Definition with_tail (fe : t) (tail : option FE.t) : t :=
+      (fe.1, CombEntry.make (ttbr fe) (steps fe) tail).
+
+    Definition append (fe : t) (idx : bv 9) (fe2 : FE.t) (pte1 : bv 64) :
+        result string t :=
+      if child_lvl (lvl fe) is Some clvl then
+        let cvap : prefix clvl := bv_concat (prefix_bits clvl) (vap fe) idx in
+        let casid := if bool_decide (is_global clvl pte1) then None else asid fe in
+        Ok (S1Key.make clvl (upper fe) (vmid fe) casid cvap,
+            CombEntry.make (ttbr fe) (steps fe ++ [(fe2, pte1)]) None)
+      else Error "Cannot extend a leaf level CombFE entry".
+  End CombFE.
+  Export (hints) CombFE.
+
+  Module CombTLB.
+    Definition T (lvl : Level) := gmap (S1Key.ND lvl) (list (CombEntry.t * Entry.events)).
+    #[export] Typeclasses Transparent T.
+    Definition t := hvec T.
+    #[export] Typeclasses Transparent t.
+    Definition init : t := hvec_func (λ _, ∅).
+
+    Definition get (k : S1Key.t) (ctlb : t) : list (CombEntry.t * Entry.events) :=
+      (hget (S1Key.lvl k) ctlb) !! (S1Key.nd_key k) |> default [].
+
+    Definition get_fe (ctlb : t) (k : S1Key.t) : list (CombFE.t * Entry.events) :=
+      map (λ '(entry, events), ((k, entry), events)) (get k ctlb).
+
+    #[export] Instance lookup_fe : Lookup CombFE.t Entry.events t :=
+      λ fe ctlb, lookup_assoc fe.2 (get fe.1 ctlb).
+
+    #[export] Instance partial_alter_fe : PartialAlter CombFE.t Entry.events t :=
+      λ f fe ctlb,
+        let '(existT lvl nd) := fe.1 in
+        hset lvl (partial_alter
+          (λ x,
+            if x is Some m then Some (partial_alter_assoc f fe.2 m)
+            else Some (partial_alter_assoc f fe.2 []))
+          nd (hget lvl ctlb)) ctlb.
+
+    Definition map_fe (f : CombFE.t → Entry.events → Entry.events) (ctlb : t) : t :=
+      hmap (λ lvl, imap (M := gmap _) (λ nd,
+        map (λ '(entry, evs), (entry, f (existT lvl nd, entry) evs)))) ctlb.
+
+    Definition active_entries (ctlb : t) : list CombFE.t :=
+      foldl (λ acc lvl, map_fold (λ nd entries acc,
+        foldl (λ acc '(entry, evs),
+          if evs is (Entry.Load, _) :: _ then (existT lvl nd, entry) :: acc else acc)
+          acc entries) acc (hget lvl ctlb)) [] (enum Level).
+
+    Definition entries_by_ctxt (ctlb : t)
+        : list (S1Key.t * list (CombEntry.t * Entry.events)) :=
+      foldl (λ acc lvl, map_fold (λ nd entries acc,
+        (existT lvl nd : S1Key.t, entries) :: acc) acc (hget lvl ctlb)) [] (enum Level).
+  End CombTLB.
+  Export (hints) CombTLB.
+
+  Inductive Mode :=
+  | Mode_None
+  | Mode_S1Only
+  | Mode_S2Only
+  | Mode_S1S2.
+
+  #[global] Instance Mode_dec : EqDecision Mode.
+  Proof. solve_decision. Defined.
+
   (** ** Multi-TLB container *)
   (** Top-level per-thread TLB holding independent [StageTLB.t] sub-TLBs for
-      Stage-1 EL1&0 ([s1]), Stage-1 non-VHE EL2 ([el2]), and Stage-1 VHE EL2&0
-      ([el20]), together with shared immutable memory metadata ([pte_present])
-      and architecture configuration ([ets]). *)
+      EL1&0 ([s1], [s2], [combtlb] governed by [mode]), Stage-1 non-VHE EL2
+      ([el2]), and Stage-1 VHE EL2&0 ([el20]), together with shared immutable
+      memory metadata ([pte_present]) and architecture configuration ([ets]). *)
   Record t :=
     make {
-        (** Stage-1 EL1&0 sub-TLB. *)
+        (** EL1&0 translation mode ([Mode_None] when both S1 and S2 are disabled
+            for EL1&0, e.g. pure EL2/EL2&0 execution). *)
+        mode : Mode;
+
+        (** Stage-1 EL1&0 sub-TLB (populates [vatlb] in [Mode_S1Only], and tracks
+            Stage-1 roots in both [Mode_S1Only] and [Mode_S1S2]). *)
         s1 : StageTLB.t;
+
+        (** Stage-2 IPA→PA sub-TLB (used in [Mode_S2Only] and [Mode_S1S2];
+            entries have [upper = false], [asid = Some vmid], [has_global = false]). *)
+        s2 : StageTLB.t;
+
+        (** Unified combined Stage-1+2 VA→PA TLB (used in [Mode_S1S2]). *)
+        combtlb : CombTLB.t;
 
         (** Stage-1 EL2 (non-VHE) sub-TLB: [has_global = false], [upper = false],
             [tag = 0%bv]. *)
@@ -1359,7 +1634,7 @@ Module TLB.
       }.
 
   #[global] Instance eta : Settable _ :=
-    settable! make <s1; el2; el20; pte_present; ets>.
+    settable! make <mode; s1; s2; combtlb; el2; el20; pte_present; ets>.
 
   (** Compute the [pte_present] field from the initial memory: for each physical
       page, the list of 8-byte slots of that page (identified by their index in
@@ -1420,28 +1695,161 @@ Module TLB.
     Section TLBFillTime.
       Context (time : nat).
 
-      (** Fill all entries reachable from the given regime roots at [time]. *)
-      Definition fill_from_roots
-          (s1_roots el2_roots el20_roots : list StageTLB.root) : tlb_mon () :=
-        (if is_emptyb s1_roots then mret ()
-         else run_stage s1 (λ present, StageTLB.fill_from_roots imem mem present time s1_roots));;
-        (if is_emptyb el2_roots then mret ()
-         else run_stage el2 (λ present, StageTLB.fill_from_roots imem mem present time el2_roots));;
-        (if is_emptyb el20_roots then mret ()
-         else run_stage el20 (λ present, StageTLB.fill_from_roots imem mem present time el20_roots)).
+      (** *** Combined Stage-1+2 filling *)
+
+      Definition anyM {A} (xs : list A) (f : A → tlb_mon bool) : tlb_mon bool :=
+        for x in xs do f x end |$> List.existsb id.
+
+      (** Ensure an entry is active in [combtlb] at [time], returning [true] if
+          it was newly loaded or re-loaded. *)
+      Definition fill_comb_entry (entry : CombFE.t) : tlb_mon bool :=
+        events ← mget ((.!! entry) ∘ combtlb);
+        if events is Some ((Entry.Load, _) :: _) then mret false
+        else
+          msetv ((.!! entry) ∘ combtlb) (Some ((Entry.Load, time) :: default [] events));;
+          mret true.
+
+      (** Read all [idxs] in [table_pn] that satisfy [pred], invoking [f] on each. *)
+      Definition for_present_ptes (table_pn : pn) (idxs : list (bv 9))
+          (pred : bv 64 → Prop) `{∀ e, Decision (pred e)}
+          (f : bv 9 → bv 64 → tlb_mon bool) : tlb_mon bool :=
+        anyM idxs (λ idx,
+          if Memory.read_word (index_table table_pn idx) imem mem time is Ok pte then
+            if decide (pred pte) then f idx pte else mret false
+          else mret false).
+
+      Definition matching_s2_for_ipa (vmid : bv 16) (ipa_pn : pn)
+          (active_s2 : list FE.t) : list FE.t :=
+        filter (λ fe2, FE.asid fe2 = Some vmid ∧
+                       vpn_prefix (FE.lvl fe2) ipa_pn = FE.va fe2) active_s2.
+
+      (** Seed Stage-1 level-0 combined entries directly from complete readable
+          Stage-2 translations of each active Stage-1 root table ([fill-s1-root]). *)
+      Definition fill_s1_root
+          (s1_roots : list StageTLB.root)
+          (active_vmids : list (bv 16))
+          (active_s2 : list FE.t) : tlb_mon bool :=
+        anyM s1_roots (λ '(asid, val_ttbr, upper),
+          let ipa_pn := ttbr_root_table val_ttbr in
+          anyM active_vmids (λ vmid,
+            anyM (matching_s2_for_ipa vmid ipa_pn active_s2) (λ fe2,
+              if decide (FE.is_leaf fe2 ∧ s2_allow_read (FE.pte fe2)) then
+                let table_pa_pn := leaf_output_pn (FE.lvl fe2) (FE.pte fe2) ipa_pn in
+                idxs ← mget ((.!!! table_pa_pn) ∘ pte_present);
+                for_present_ptes table_pa_pn idxs (is_table 0%fin) (λ idx pte1,
+                  fill_comb_entry (CombFE.make0 upper vmid asid idx val_ttbr fe2 pte1))
+              else mret false))).
+
+      (** Perform one round of [tlb-fill-s1-tail-table], [tlb-fill-s1-tail-leaf],
+          [tlb-fill-s1-tail-extend], and [tlb-fill-s1-step] over all active
+          combined entries. *)
+      Definition fill_comb_round
+          (active_asids active_vmids : list (bv 16))
+          (active_s2 : list FE.t) : tlb_mon bool :=
+        entries ← mget (CombTLB.active_entries ∘ combtlb);
+        anyM entries (λ fe1,
+          if decide (CombFE.vmid fe1 ∈ active_vmids ∧
+                     CombFE.is_active_asid_or_global active_asids fe1) then
+            let s1_lvl := CombFE.lvl fe1 in
+            let pte1 := CombFE.pte fe1 in
+            match CombFE.tail_s2 fe1 with
+            | None =>
+                let matched_s2 : list FE.t :=
+                  if decide (CombFE.is_s1_table fe1 ∧
+                             CombFE.is_active_asid active_asids fe1) then
+                    (* tlb-fill-s1-tail-table *)
+                    matching_s2_for_ipa (CombFE.vmid fe1) (next_table pte1) active_s2
+                  else if decide (CombFE.is_s1_leaf fe1) then
+                    (* tlb-fill-s1-tail-leaf *)
+                    filter (λ fe2,
+                      FE.asid fe2 = Some (CombFE.vmid fe1) ∧
+                      s2_prefix_matches_s1_leaf s1_lvl pte1
+                        (FE.lvl fe2) (FE.va fe2) = true) active_s2
+                  else [] in
+                anyM matched_s2 (λ fe2,
+                  fill_comb_entry (CombFE.with_tail fe1 (Some fe2)))
+            | Some fe2 =>
+                if decide (FE.is_table fe2) then
+                  (* tlb-fill-s1-tail-extend *)
+                  if child_lvl (FE.lvl fe2) is Some clvl then
+                    let next_pn := FE.next_table fe2 in
+                    present_idxs ← mget ((.!!! next_pn) ∘ pte_present);
+                    let allowed_idxs : list (bv 9) :=
+                      if decide (CombFE.is_s1_table fe1) then
+                        [vpn_level_index clvl (next_table pte1)]
+                      else if s1_leaf_child_s2_idx s1_lvl pte1 clvl is Some idx then
+                        [idx]
+                      else present_idxs in
+                    for_present_ptes next_pn allowed_idxs (is_tlb_fillable clvl) (λ idx pte,
+                      fe2' ← mlift $ FE.append_gen false fe2 idx pte;
+                      fill_comb_entry (CombFE.with_tail fe1 (Some fe2')))
+                  else mret false
+                else if decide (FE.is_leaf fe2 ∧
+                                s2_allow_read (FE.pte fe2) ∧
+                                CombFE.is_s1_table fe1 ∧
+                                CombFE.is_active_asid active_asids fe1) then
+                  (* tlb-fill-s1-step *)
+                  if child_lvl s1_lvl is Some next_s1_lvl then
+                    let table_ipa_pn := next_table pte1 in
+                    if decide (vpn_prefix (FE.lvl fe2) table_ipa_pn = FE.va fe2) then
+                      let table_pa_pn := leaf_output_pn (FE.lvl fe2) (FE.pte fe2) table_ipa_pn in
+                      idxs ← mget ((.!!! table_pa_pn) ∘ pte_present);
+                      for_present_ptes table_pa_pn idxs (is_tlb_fillable next_s1_lvl)
+                        (λ idx next_pte1,
+                          fe1' ← mlift $ CombFE.append fe1 idx fe2 next_pte1;
+                          fill_comb_entry fe1')
+                    else mret false
+                  else mret false
+                else mret false
+            end
+          else mret false).
+
+      Fixpoint fill_comb_saturate (fuel : nat)
+          (active_asids active_vmids : list (bv 16))
+          (active_s2 : list FE.t) : tlb_mon () :=
+        match fuel with
+        | 0 => mret ()
+        | S fuel' =>
+            changed ← fill_comb_round active_asids active_vmids active_s2;
+            if (changed : bool) then
+              fill_comb_saturate fuel' active_asids active_vmids active_s2
+            else mret ()
+        end.
+
+      (** Saturate [combtlb] at [time] against the currently active entries of [s2]. *)
+      Definition fill_comb_at
+          (s1_roots s2_roots : list StageTLB.root) : tlb_mon () :=
+        let active_vmids := s2_roots.*1.*1 |> remove_dups in
+        let active_asids := s1_roots.*1.*1 |> remove_dups in
+        active_s2 ← mget (VATLB.active_entries ∘ StageTLB.vatlb ∘ s2);
+        _ ← fill_s1_root s1_roots active_vmids active_s2;
+        (* Maximum chain length from L0 entry to complete L3 leaf is 20 transitions. *)
+        fill_comb_saturate 25%nat active_asids active_vmids active_s2.
 
       (** Update all active sub-TLBs for the write that is present at [time]
           based on the provided context roots. This assumes that [write] is
           indeed the event that happened at [time]. *)
       Definition fill_write
-          (s1_roots el2_roots el20_roots : list StageTLB.root)
+          (s1_roots s2_roots el2_roots el20_roots : list StageTLB.root)
           (write : Msg.t) : tlb_mon () :=
         let addr := Msg.addr write in
         let page := pa_to_pn addr in
         guard_or "SCA write across pages"
           (page = pa_to_pn (addr_addN addr (N.pred (Msg.size write))));;
-        (if is_emptyb s1_roots then mret ()
-         else run_stage s1 (λ present, StageTLB.fill_write imem mem present time s1_roots page));;
+        m ← mget mode;
+        (match m with
+         | Mode_None => mret ()
+         | Mode_S1Only =>
+             if is_emptyb s1_roots then mret ()
+             else run_stage s1 (λ present, StageTLB.fill_write imem mem present time s1_roots page)
+         | Mode_S2Only =>
+             if is_emptyb s2_roots then mret ()
+             else run_stage s2 (λ present, StageTLB.fill_write imem mem present time s2_roots page)
+         | Mode_S1S2 =>
+             (if is_emptyb s2_roots then mret ()
+              else run_stage s2 (λ present, StageTLB.fill_write imem mem present time s2_roots page));;
+             fill_comb_at s1_roots s2_roots
+         end);;
         (if is_emptyb el2_roots then mret ()
          else run_stage el2 (λ present, StageTLB.fill_write imem mem present time el2_roots page));;
         (if is_emptyb el20_roots then mret ()
@@ -1466,15 +1874,17 @@ Module TLB.
       Proof. unfold_decide. Defined.
 
       (** Decide if TLBI instruction affects a given ASID-tagged Stage-1 entry
-          ([Regime_EL10] or [Regime_EL20]). *)
+          ([Regime_EL10] in [Mode_S1Only], or [Regime_EL20]). *)
       Definition affects (tlbi : TLBI.t) (fe : FE.t): Prop :=
         match tlbi with
         | TLBI.All _ _ => True
-        | TLBI.Va _ _ asid upper vpn last =>
+        | TLBI.Vmall _ _ _ => True
+        | TLBI.Va _ _ _ asid upper vpn last =>
           (FE.asid fe = None ∨ affects_asid asid fe)
           ∧ affects_va upper vpn last fe
-        | TLBI.Asid _ _ asid => affects_asid asid fe
-        | TLBI.Vaa _ _ upper vpn last => affects_va upper vpn last fe
+        | TLBI.Asid _ _ _ asid => affects_asid asid fe
+        | TLBI.Vaa _ _ _ upper vpn last => affects_va upper vpn last fe
+        | TLBI.Ipa _ _ _ _ => False
         end.
       Instance Decision_affects (tlbi : TLBI.t) (fe : FE.t):
         Decision (affects tlbi fe).
@@ -1485,33 +1895,95 @@ Module TLB.
       Definition affects_el2 (tlbi : TLBI.t) (fe : FE.t) : Prop :=
         match tlbi with
         | TLBI.All _ _ => True
-        | TLBI.Va _ _ _ _ vpn last => affects_va false vpn last fe
-        | TLBI.Vaa _ _ _ vpn last => affects_va false vpn last fe
-        | TLBI.Asid _ _ _ => False
+        | TLBI.Va _ _ _ _ _ vpn last => affects_va false vpn last fe
+        | TLBI.Vaa _ _ _ _ vpn last => affects_va false vpn last fe
+        | _ => False
         end.
       Instance Decision_affects_el2 (tlbi : TLBI.t) (fe : FE.t) :
         Decision (affects_el2 tlbi fe).
       Proof. unfold_decide. Defined.
 
+      (** Decide if TLBI instruction affects a Stage-2 entry ([tlbi-affects_s2]) *)
+      Definition affects_s2 (tlbi : TLBI.t) (fe2 : FE.t) : Prop :=
+        match tlbi with
+        | TLBI.All _ _ => True
+        | TLBI.Vmall TLBI.S12 _ vmid => FE.asid fe2 = Some vmid
+        | TLBI.Ipa _ vmid ipn last =>
+            FE.asid fe2 = Some vmid ∧ affects_va false ipn last fe2
+        | _ => False
+        end.
+      Instance Decision_affects_s2 (tlbi : TLBI.t) (fe2 : FE.t) :
+        Decision (affects_s2 tlbi fe2).
+      Proof. unfold_decide. Defined.
+
+      Definition affects_comb_va (vmid : bv 16) (upper : bool) (vpn : pn)
+          (last : bool) (fe1 : CombFE.t) : Prop :=
+        CombFE.vmid fe1 = vmid ∧
+        CombFE.upper fe1 = upper ∧
+        vpn_prefix (CombFE.lvl fe1) vpn = CombFE.vap fe1 ∧
+        (if last then CombFE.is_s1_leaf fe1 else True).
+      Instance Decision_affects_comb_va vmid upper vpn last fe1 :
+        Decision (affects_comb_va vmid upper vpn last fe1).
+      Proof. unfold_decide. Defined.
+
+      (** Decide if TLBI instruction affects a combined Stage-1+2 entry
+          ([tlbi-affects_s1]). Crucially, [TLBI.Ipa] does NOT affect [combtlb]. *)
+      Definition affects_comb (tlbi : TLBI.t) (fe1 : CombFE.t) : Prop :=
+        match tlbi with
+        | TLBI.All _ _ => True
+        | TLBI.Vmall _ _ vmid => CombFE.vmid fe1 = vmid
+        | TLBI.Asid _ _ vmid asid =>
+            CombFE.vmid fe1 = vmid ∧ CombFE.asid fe1 = Some asid
+        | TLBI.Va _ _ vmid asid upper vpn last =>
+            (CombFE.asid fe1 = None ∨ CombFE.asid fe1 = Some asid) ∧
+            affects_comb_va vmid upper vpn last fe1
+        | TLBI.Vaa _ _ vmid upper vpn last =>
+            affects_comb_va vmid upper vpn last fe1
+        | TLBI.Ipa _ _ _ _ => False
+        end.
+      Instance Decision_affects_comb (tlbi : TLBI.t) (fe1 : CombFE.t) :
+        Decision (affects_comb tlbi fe1).
+      Proof. unfold_decide. Defined.
+
       (** Updates the TLB for the TLBI that is present at [time] based on the
           provided context roots. Dispatches exclusively to the target regime's
-          sub-TLB so invalidations never leak across regimes. *)
+          sub-TLBs so invalidations never leak across regimes. *)
       Definition fill_tlbi
-          (s1_roots el2_roots el20_roots : list StageTLB.root)
+          (s1_roots s2_roots el2_roots el20_roots : list StageTLB.root)
           (tlbi : TLBI.t) : tlb_mon () :=
+        let tlbi_tid := TLBI.tid tlbi in
         match TLBI.regime tlbi with
         | Regime_EL10 =>
-            run_stage s1 (λ present,
-              StageTLB.invalidate_tlbi imem mem present time s1_roots
-                (TLBI.tid tlbi) (TLBI.last tlbi) (affects tlbi))
+            let inv_comb fe evs :=
+              if decide (affects_comb tlbi fe) then
+                if evs is [] then [] else (Entry.Tlbi tlbi_tid, time) :: evs
+              else evs in
+            m ← mget mode;
+            match m with
+            | Mode_None => mret ()
+            | Mode_S1Only =>
+                run_stage s1 (λ present,
+                  StageTLB.invalidate_tlbi imem mem present time s1_roots
+                    tlbi_tid (TLBI.last tlbi) (affects tlbi))
+            | Mode_S2Only =>
+                run_stage s2 (λ present,
+                  StageTLB.invalidate_tlbi imem mem present time s2_roots
+                    tlbi_tid (TLBI.last tlbi) (affects_s2 tlbi))
+            | Mode_S1S2 =>
+                run_stage s2 (λ present,
+                  StageTLB.invalidate_tlbi imem mem present time s2_roots
+                    tlbi_tid (TLBI.last tlbi) (affects_s2 tlbi));;
+                mset combtlb (CombTLB.map_fe inv_comb);;
+                fill_comb_at s1_roots s2_roots
+            end
         | Regime_EL2 =>
             run_stage el2 (λ present,
               StageTLB.invalidate_tlbi imem mem present time el2_roots
-                (TLBI.tid tlbi) (TLBI.last tlbi) (affects_el2 tlbi))
+                tlbi_tid (TLBI.last tlbi) (affects_el2 tlbi))
         | Regime_EL20 =>
             run_stage el20 (λ present,
               StageTLB.invalidate_tlbi imem mem present time el20_roots
-                (TLBI.tid tlbi) (TLBI.last tlbi) (affects tlbi))
+                tlbi_tid (TLBI.last tlbi) (affects tlbi))
         | _ => mthrow "Unsupported TLBI regime"
         end.
 
@@ -1519,58 +1991,83 @@ Module TLB.
           provided context roots. This assumes that [ev] is indeed the event
           that happened at [time]. *)
       Definition fill_event
-          (s1_roots el2_roots el20_roots : list StageTLB.root)
+          (s1_roots s2_roots el2_roots el20_roots : list StageTLB.root)
           (ev : Ev.t) : tlb_mon () :=
         match ev with
-        | Ev.Msg msg => fill_write s1_roots el2_roots el20_roots msg
+        | Ev.Msg msg => fill_write s1_roots s2_roots el2_roots el20_roots msg
         | Ev.Tlbi tlbi recipient _ =>
             if decide (tid = recipient) then
-              fill_tlbi s1_roots el2_roots el20_roots tlbi
+              fill_tlbi s1_roots s2_roots el2_roots el20_roots tlbi
             else mret ()
         end.
+
+      (** Activate newly added roots at [time]. *)
+      Definition fill_roots_added
+          (added_s1 added_s2 added_el2 added_el20 post_s1 post_s2 : list StageTLB.root) :
+          tlb_mon () :=
+        m ← mget mode;
+        (match m with
+         | Mode_None => mret ()
+         | Mode_S1Only =>
+             if is_emptyb added_s1 then mret ()
+             else run_stage s1 (λ present, StageTLB.fill_from_roots imem mem present time added_s1)
+         | Mode_S2Only =>
+             if is_emptyb added_s2 then mret ()
+             else run_stage s2 (λ present, StageTLB.fill_from_roots imem mem present time added_s2)
+         | Mode_S1S2 =>
+             (if is_emptyb added_s2 then mret ()
+              else run_stage s2 (λ present, StageTLB.fill_from_roots imem mem present time added_s2));;
+             if is_emptyb added_s1 && is_emptyb added_s2 then mret ()
+             else fill_comb_at post_s1 post_s2
+         end);;
+        (if is_emptyb added_el2 then mret ()
+         else run_stage el2 (λ present, StageTLB.fill_from_roots imem mem present time added_el2));;
+        (if is_emptyb added_el20 then mret ()
+         else run_stage el20 (λ present, StageTLB.fill_from_roots imem mem present time added_el20)).
     End TLBFillTime.
 
     (** *** TLB filling top-level *)
     (** This provides the top-level TLB functions. Whenever a TLB-relevant event
-        happens, the TLB must be updated with these functions.
-
-        In theory given a local event list and a memory history, the TLB value
-        should be the same (except maybe for some entries with empty event
-        lists). In other words the context functions [fill_cse] and
-        [fill_stage_root] should commute with [fill_promise] (as long as the time
-        of the first two is before the end of memory). This fact has not been
-        proven though. *)
+        happens, the TLB must be updated with these functions. *)
 
     (** Load [tmin..tmax], activating roots after the event at their timestamp.
         Assumes the TLB is loaded up to [tmin] excluded and [length mem = tmax]. *)
     Fixpoint fill_from_btw
-        (s1_roots el2_roots el20_roots : list (StageTLB.root * nat))
+        (s1_roots s2_roots el2_roots el20_roots : list (StageTLB.root * nat))
         (tmin tmax : nat) (mem : Memory.t) : tlb_mon () :=
       if decide (tmax < tmin) then mret () else
       if tmax is S ntmax then
         if mem is ev :: nmem then
           let active_s1 := filter (λ '(_, time), time < tmax) s1_roots in
           let added_s1 := filter (λ '(_, time), time = tmax) s1_roots in
+          let active_s2 := filter (λ '(_, time), time < tmax) s2_roots in
+          let added_s2 := filter (λ '(_, time), time = tmax) s2_roots in
           let active_el2 := filter (λ '(_, time), time < tmax) el2_roots in
           let added_el2 := filter (λ '(_, time), time = tmax) el2_roots in
           let active_el20 := filter (λ '(_, time), time < tmax) el20_roots in
           let added_el20 := filter (λ '(_, time), time = tmax) el20_roots in
-          fill_from_btw active_s1 active_el2 active_el20 tmin ntmax nmem;;
-          fill_event tmax active_s1.*1 active_el2.*1 active_el20.*1 ev;;
-          fill_from_roots tmax added_s1.*1 added_el2.*1 added_el20.*1
+          fill_from_btw active_s1 active_s2 active_el2 active_el20 tmin ntmax nmem;;
+          fill_event tmax active_s1.*1 active_s2.*1 active_el2.*1 active_el20.*1 ev;;
+          if (is_emptyb added_s1 && is_emptyb added_s2 &&
+              is_emptyb added_el2 && is_emptyb added_el20) then mret ()
+          else
+            fill_roots_added tmax added_s1.*1 added_s2.*1 added_el2.*1 added_el20.*1
+              ((added_s1 ++ active_s1).*1) ((added_s2 ++ active_s2).*1)
         else mthrow "fill_from_btw: Invalid precondition"
       else mthrow "fill_from_btw: Invalid precondition".
 
     (** Load from [time] to the end of memory.
         Assumes the TLB is loaded up to [time] excluded. *)
     Definition fill_from
-        (s1_roots el2_roots el20_roots : list (StageTLB.root * nat))
+        (s1_roots s2_roots el2_roots el20_roots : list (StageTLB.root * nat))
         (time : nat) : tlb_mon () :=
-      fill_from_btw s1_roots el2_roots el20_roots time (length mem) mem.
+      fill_from_btw s1_roots s2_roots el2_roots el20_roots time (length mem) mem.
 
     (** Rolls back to how the TLB was just after processing memory event [time] *)
     Definition roll_back (time : nat) : tlb_mon () :=
       run_stage s1 (λ _, StageTLB.roll_back time);;
+      run_stage s2 (λ _, StageTLB.roll_back time);;
+      mset combtlb (CombTLB.map_fe (λ _, filter (λ '(_, evtime), evtime ≤ time)));;
       run_stage el2 (λ _, StageTLB.roll_back time);;
       run_stage el20 (λ _, StageTLB.roll_back time).
 
@@ -1584,57 +2081,76 @@ Module TLB.
       else [].
 
     (** Applies the effect of a CSE to the TLB, with the post-CSE values of
-        Stage-1 EL1&0, EL2, and EL2&0 TTBRs. *)
+        Stage-1 EL1&0, Stage-2 VTTBR, EL2, and EL2&0 TTBRs. *)
     Definition fill_cse (time : nat)
         (s1_ttbrs : option (bv 64 * option (bv 64)))
+        (s2_vttbr : option (bv 64))
         (el2_ttbr0 : option (bv 64))
         (el20_ttbrs : option (bv 64 * option (bv 64))) : tlb_mon () :=
-      (* We have to roll_back the TLB to before the CSE and then reload with the
-         new context. The fact that we are doing a CSE at timestamp [time]
-         proves that none of the entry we are rolling back were actually used
-         po-before the CSE *)
       roll_back time;;
       let s1_roots' := asid_roots_of_ttbrs time s1_ttbrs in
+      let s2_roots' :=
+        if s2_vttbr is Some vttbr then
+          [((bv_extract 48 16 vttbr, vttbr, false), time)]
+        else [] in
       let el2_roots' :=
-        if el2_ttbr0 is Some ttbr0 then [((0%bv, ttbr0, false), time)] else [] in
+        if el2_ttbr0 is Some ttbr0 then [((bv_0 16, ttbr0, false), time)] else [] in
       let el20_roots' := asid_roots_of_ttbrs time el20_ttbrs in
       msetv (StageTLB.roots ∘ s1) s1_roots';;
+      msetv (StageTLB.roots ∘ s2) s2_roots';;
       msetv (StageTLB.roots ∘ el2) el2_roots';;
       msetv (StageTLB.roots ∘ el20) el20_roots';;
-      fill_from s1_roots' el2_roots' el20_roots' (S time).
+      fill_from s1_roots' s2_roots' el2_roots' el20_roots' (S time).
 
-    (** Adds a new root context to a sub-TLB at time [time] (which means that
-        the new context is visible after [time]). Done by system register
-        writes. *)
-    Definition fill_stage_root (proj : t → StageTLB.t) {_ : Setter proj}
-        (r : StageTLB.root) (time : nat) : tlb_mon () :=
-      (* TLBIs can affect every root, so roll back and refill them together. *)
-      roll_back time;;
-      mset (StageTLB.roots ∘ proj) ((r, time)::.);;
-      run_stage proj (λ present, StageTLB.fill_from_roots imem mem present time [r]);;
+    Definition fill_after_root_add
+        (added_s1 added_s2 added_el2 added_el20 : list StageTLB.root)
+        (time : nat) : tlb_mon () :=
       sr1 ← mget (StageTLB.roots ∘ s1);
+      sr2 ← mget (StageTLB.roots ∘ s2);
       sel2 ← mget (StageTLB.roots ∘ el2);
       sel20 ← mget (StageTLB.roots ∘ el20);
-      fill_from sr1 sel2 sel20 (S time).
+      let cur_s1 := filter (λ '(_, t), t ≤ time) sr1 in
+      let cur_s2 := filter (λ '(_, t), t ≤ time) sr2 in
+      fill_roots_added time added_s1 added_s2 added_el2 added_el20 cur_s1.*1 cur_s2.*1;;
+      fill_from sr1 sr2 sel2 sel20 (S time).
 
+    (** Adds a new Stage-1 EL1&0 root context to the TLB at time [time]. *)
     Definition fill_asid_root (asid_root : StageTLB.root) (time : nat) :
         tlb_mon () :=
-      fill_stage_root s1 asid_root time.
+      roll_back time;;
+      mset (StageTLB.roots ∘ s1) ((asid_root, time)::.);;
+      fill_after_root_add [asid_root] [] [] [] time.
 
+    (** Adds a new Stage-2 root context to the TLB at time [time]. *)
+    Definition fill_vmid_root (vmid : bv 16) (val_vttbr : bv 64) (time : nat) :
+        tlb_mon () :=
+      let s2_root : StageTLB.root := (vmid, val_vttbr, false) in
+      roll_back time;;
+      mset (StageTLB.roots ∘ s2) ((s2_root, time)::.);;
+      fill_after_root_add [] [s2_root] [] [] time.
+
+    (** Adds a new non-VHE EL2 root context to the TLB at time [time]. *)
     Definition fill_el2_root (val_ttbr0 : bv 64) (time : nat) : tlb_mon () :=
-      fill_stage_root el2 (0%bv, val_ttbr0, false) time.
+      let el2_root : StageTLB.root := (bv_0 16, val_ttbr0, false) in
+      roll_back time;;
+      mset (StageTLB.roots ∘ el2) ((el2_root, time)::.);;
+      fill_after_root_add [] [] [el2_root] [] time.
 
+    (** Adds a new VHE EL2&0 root context to the TLB at time [time]. *)
     Definition fill_el20_root (asid_root : StageTLB.root) (time : nat) :
         tlb_mon () :=
-      fill_stage_root el20 asid_root time.
+      roll_back time;;
+      mset (StageTLB.roots ∘ el20) ((asid_root, time)::.);;
+      fill_after_root_add [] [] [] [asid_root] time.
 
     (** Adds a new event at the end of memory. This is called whenever a promise
         is made. *)
     Definition fill_promise (ev : Ev.t) : tlb_mon () :=
       sr1 ← mget (StageTLB.roots ∘ s1);
+      sr2 ← mget (StageTLB.roots ∘ s2);
       sel2 ← mget (StageTLB.roots ∘ el2);
       sel20 ← mget (StageTLB.roots ∘ el20);
-      fill_event (length mem) sr1.*1 sel2.*1 sel20.*1 ev.
+      fill_event (length mem) sr1.*1 sr2.*1 sel2.*1 sel20.*1 ev.
 
   End TLBFill.
 
@@ -1664,6 +2180,12 @@ Module TLB.
     else if allow_missing then mret []
     else mthrow "TTBR0_EL1 not set".
 
+  (** Collect the initial Stage-2 root from [VTTBR_EL2] in [iregs]. *)
+  Definition init_vmid_roots (iregs : registerMap) :
+      result string (list (StageTLB.root * nat)) :=
+    vttbr ← othrow "VTTBR_EL2 not set" $ reg_lookup VTTBR_EL2 iregs;
+    mret [((bv_extract 48 16 vttbr, vttbr, false), 0%nat)].
+
   (** Collect initial non-VHE [Regime_EL2] root from [TTBR0_EL2]. *)
   Definition init_el2_roots (iregs : registerMap) (allow_missing : bool) :
       result string (list (StageTLB.root * nat)) :=
@@ -1687,17 +2209,13 @@ Module TLB.
     else mthrow "TTBR0_EL2 not set".
 
   (** Returns an initial TLB value for an initial state, populating only the
-      enabled sub-TLBs ([s1], [el2], [el20]) and leaving unused ones empty. *)
+      enabled sub-TLBs ([s1]/[s2]/[combtlb] per EL1&0 mode, plus [el2]/[el20])
+      and leaving unused sub-TLBs empty. *)
   Definition init (tid : nat) (imem : memoryMap) (iregs : registerMap)
-      (s1_enabled el2_enabled e2h allow_missing_s1 : bool) :
+      (s1_enabled s2_enabled el2_enabled e2h allow_missing_s1 : bool) :
       result string t :=
     ets ← get_ets iregs;
     let present := get_pte_present imem in
-    s1 ←
-      (if s1_enabled then
-         asid_roots ← init_asid_roots iregs allow_missing_s1;
-         StageTLB.init imem present true asid_roots
-       else mret (StageTLB.empty true []));
     el2 ←
       (if el2_enabled && negb e2h then
          el2_roots ← init_el2_roots iregs false;
@@ -1708,7 +2226,24 @@ Module TLB.
          el20_roots ← init_el20_roots iregs false;
          StageTLB.init imem present true el20_roots
        else mret (StageTLB.empty true []));
-    mret (make s1 el2 el20 present ets).
+    match s1_enabled, s2_enabled with
+    | true, false =>
+        ar ← init_asid_roots iregs allow_missing_s1;
+        s1 ← StageTLB.init imem present true ar;
+        mret (make Mode_S1Only s1 (StageTLB.empty false []) CombTLB.init el2 el20 present ets)
+    | false, true =>
+        vr ← init_vmid_roots iregs;
+        s2 ← StageTLB.init imem present false vr;
+        mret (make Mode_S2Only (StageTLB.empty true []) s2 CombTLB.init el2 el20 present ets)
+    | true, true =>
+        vr ← init_vmid_roots iregs;
+        ar ← init_asid_roots iregs allow_missing_s1;
+        s2 ← StageTLB.init imem present false vr;
+        make Mode_S1S2 (StageTLB.empty true ar) s2 CombTLB.init el2 el20 present ets
+        |> fill_comb_at imem [] 0 ar.*1 vr.*1 |$> fst
+    | false, false =>
+        mret (make Mode_None (StageTLB.empty true []) (StageTLB.empty false []) CombTLB.init el2 el20 present ets)
+    end.
 
 
   (** ** TLB lookup *)
@@ -1732,11 +2267,134 @@ Module TLB.
     StageTLB.lookup tid imem mem stlb ifetch upper vpn asid
       tmin_ok tmin_unc tmax.
 
+  (** Lookup all Stage-2 entries reachable from the Stage-2 sub-TLB for [ipn]
+      under [vmid]. *)
+  Definition lookup_s2 (tid : nat) (imem : memoryMap) (mem : Memory.t)
+      (tlb : TLB.t) (ifetch : bool) (vmid : bv 16) (ipn : pn)
+      (tmin_ok tmin_unc tmax : nat) : list Result.t :=
+    StageTLB.lookup_s2 tid imem mem tlb.(s2) ifetch vmid ipn
+      tmin_ok tmin_unc tmax.
+
+  (** *** Two-stage combined lookup ([s1] in VMStage2) *)
+  Section CombLookup.
+    Context (tid : nat) (imem : memoryMap) (mem : Memory.t).
+    Context (tlb : TLB.t) (ifetch : bool).
+    Context (accdesc : AccessDescriptor) (upper : bool) (vpn : pn)
+            (vmid asid : bv 16) (vttbrs : list (bv 64 * view)).
+
+    Definition get_comb_fes : list (CombFE.t * Entry.events) :=
+      let keys :=
+        map (λ lvl, S1Key.make lvl upper vmid None (vpn_prefix lvl vpn)) [1; 2; 3]%fin ++
+        map (λ lvl, S1Key.make lvl upper vmid (Some asid) (vpn_prefix lvl vpn)) (enum Level) in
+      keys |> map (CombTLB.get_fe tlb.(combtlb)) |> List.concat.
+
+    (** Dispatch on [CombFE.tail_s2 fe1] for a Stage-2 target [target_ipa_pn]:
+        handles uncacheable S2 L0/L1-L3 faults uniformly, delegating the
+        matching S2-leaf case to [on_s2_leaf]. *)
+    Definition comb_tail_lookup (fe1 : CombFE.t) (events : Entry.events)
+        (s2rs ptes_prefix : list (bv 64)) (target_ipa_pn : pn)
+        (tmin_unc tmax : nat)
+        (on_s2_leaf : FE.t → list (bv 64) → list (bv 64) → list Result.t) :
+        list Result.t :=
+      let s1_root := Some (CombFE.ttbr fe1) in
+      match CombFE.tail_s2 fe1 with
+      | None =>
+          (* Case 5: Stage-2 L0 uncacheable fault *)
+          vttbrs |> map (λ '(vttbr, vv),
+            get_uncacheable_results tid imem mem ifetch s1_root (s2rs ++ [vttbr]) ptes_prefix
+              events (ttbr_root_table vttbr) 0%fin target_ipa_pn (tmin_unc ⊔ vv) tmax)
+          |> List.concat
+      | Some fe2 =>
+          let s2rs' := s2rs ++ [FE.ttbr fe2] in
+          let path' := ptes_prefix ++ FE.ptes fe2 in
+          if decide (FE.is_table fe2) then
+            (* Case 4: Stage-2 L1-L3 uncacheable fault *)
+            if decide (vpn_prefix (FE.lvl fe2) target_ipa_pn = FE.va fe2) then
+              if child_lvl (FE.lvl fe2) is Some clvl then
+                get_uncacheable_results tid imem mem ifetch s1_root s2rs' path'
+                  events (FE.next_table fe2) clvl target_ipa_pn tmin_unc tmax
+              else []
+            else []
+          else if decide (FE.is_leaf fe2 ∧
+                          vpn_prefix (FE.lvl fe2) target_ipa_pn = FE.va fe2) then
+            on_s2_leaf fe2 s2rs' path'
+          else []
+      end.
+
+    Definition get_result_from_comb_FE (fe1 : CombFE.t) (events : Entry.events)
+        (tmin_ok tmin_unc tmax : nat) : list Result.t :=
+      let '(s2rs, ptes_prefix) := CombFE.flatten_steps fe1 in
+      let s1_root := Some (CombFE.ttbr fe1) in
+      let s1_lvl := CombFE.lvl fe1 in
+      let pte1 := CombFE.pte fe1 in
+      if negb (CombFE.steps_permit accdesc (CombFE.steps fe1)) then
+        (* Case 1b: Stage-1 permission fault (table or leaf). Emit once from
+           the [tail_s2 = None] entry at the first denying Stage-1 step. *)
+        if (CombFE.tail_s2 fe1 =? None) &&
+           CombFE.steps_permit accdesc (removelast (CombFE.steps fe1)) then
+          get_results_from_events tid ifetch s1_root s2rs ptes_prefix events tmin_ok tmax None
+        else []
+      else if decide (CombFE.is_s1_leaf fe1) then
+        let ipa_out_pn := leaf_output_pn s1_lvl pte1 vpn in
+        comb_tail_lookup fe1 events s2rs ptes_prefix ipa_out_pn tmin_unc tmax
+          (λ _ s2rs' path',
+            (* Case 1: Complete combined entry (success or final S2 perm fault) *)
+            get_results_from_events tid ifetch s1_root s2rs' path' events tmin_ok tmax None)
+      else if decide (CombFE.is_s1_table fe1) then
+        if child_lvl s1_lvl is Some s1_next_lvl then
+          let target_ipa_pn := next_table pte1 in
+          comb_tail_lookup fe1 events s2rs ptes_prefix target_ipa_pn tmin_unc tmax
+            (λ fe2 s2rs' path',
+              if decide (s2_allow_read (FE.pte fe2)) then
+                (* Case 3: Stage-1 L1-L3 uncacheable fault *)
+                let table_pa_pn :=
+                  leaf_output_pn (FE.lvl fe2) (FE.pte fe2) target_ipa_pn in
+                get_uncacheable_results tid imem mem ifetch s1_root s2rs' path'
+                  events table_pa_pn s1_next_lvl vpn tmin_unc tmax
+              else
+                (* Case 2: Stage-2 permission fault during Stage-1 walk (s2fs1walk) *)
+                get_results_from_events tid ifetch s1_root s2rs' path' events tmin_ok tmax None)
+        else []
+      else [].
+
+    (** Stage-1 L0 root-table faults routed via [s2]:
+        - partial [s2] table walk -> S2 L1-L3 [s2fs1walk] fault
+        - complete unreadable [s2] leaf -> S2 [s2fs1walk] permission fault
+        - complete readable [s2] leaf -> S1 L0 uncacheable fault *)
+    Definition lookup_s1_root (s1_ttbr : bv 64) (tmin_ok tmin_unc tmax : nat) :
+        list Result.t :=
+      let root_ipa := ttbr_root_table s1_ttbr in
+      let s1_root := Some s1_ttbr in
+      StageTLB.lookup_s2_with tid imem mem tlb.(s2) ifetch s1_root vmid root_ipa
+        tmin_unc tmax (λ fe2 events,
+        if decide (s2_allow_read (FE.pte fe2)) then
+          let table_pa_pn := leaf_output_pn (FE.lvl fe2) (FE.pte fe2) root_ipa in
+          get_uncacheable_results tid imem mem ifetch s1_root [FE.ttbr fe2] (FE.ptes fe2)
+            events table_pa_pn 0%fin vpn tmin_unc tmax
+        else
+          get_results_from_events tid ifetch s1_root [FE.ttbr fe2] (FE.ptes fe2)
+            events tmin_ok tmax None).
+
+    Definition lookup_s1s2 (s1_ttbrs : list (bv 64 * view))
+        (tmin_ok tmin_unc tmax : nat) : list Result.t :=
+      let from_comb :=
+        get_comb_fes
+        |> map (λ '(fe1, events), get_result_from_comb_FE fe1 events tmin_ok tmin_unc tmax)
+        |> List.concat in
+      let from_root :=
+        s1_ttbrs
+        |> map (λ '(s1_ttbr, vs1),
+            lookup_s1_root s1_ttbr (tmin_ok ⊔ vs1) (tmin_unc ⊔ vs1) tmax)
+        |> List.concat in
+      from_comb ++ from_root.
+  End CombLookup.
+
 End TLB.
 Export (hints) TLB.
 
 Module VATLB := TLB.VATLB.
 Module StageTLB := TLB.StageTLB.
+Module CombTLB := TLB.CombTLB.
 
 
 (** * The thread state *)
@@ -1804,8 +2462,8 @@ Module TState.
 
         (* Per-byte coherence views *)
         coh : gmap address view;
-        (* Per-regime/ASID/page-offset translation coherence views. *)
-        tcoh : gmap (Regime * bv 16 * bv 12)%type view;
+        (* Per-regime/VMID/ASID/page-offset translation coherence views. *)
+        tcoh : gmap (Regime * bv 16 * bv 16 * bv 12)%type view;
 
         vrd : view; (* The maximum output view of a read  *)
         vwr : view; (* The maximum output view of a write  *)
@@ -1858,9 +2516,10 @@ Module TState.
        else mthrow "SCTLR_EL1 is not set");
     let sctlr2 := default 0%bv (reg_lookup SCTLR_EL2 iregs) in
     let s1_enabled := (bv_extract 0 1 sctlr1 =? 1%bv) in
+    let s2_enabled := (bv_extract 0 1 hcr =? 1%bv) && negb tge in
     let el2_enabled := (bv_extract 0 1 sctlr2 =? 1%bv) in
-    tlb ← (if s1_enabled || el2_enabled then
-            TLB.init tid imem iregs s1_enabled el2_enabled e2h allow_missing_el1
+    tlb ← (if s1_enabled || s2_enabled || el2_enabled then
+            TLB.init tid imem iregs s1_enabled s2_enabled el2_enabled e2h allow_missing_el1
             |$> Some
           else mret None);
     (* TODO check other system register values?*)
@@ -2024,6 +2683,10 @@ Module TState.
                 end;;
                 mret ()
               else mret ()
+          | VTTBR_EL2 =>
+              λ val,
+              let vmid := bv_extract 48 16 val in
+              TLB.fill_vmid_root tid imem mem vmid val v
           | TTBR0_EL2 =>
               λ val,
               for (_, vs) in el2_sctlrs do
@@ -2105,25 +2768,25 @@ Module TState.
   Definition va_page_offsets (va : bv 64) (size : N) : list (bv 12) :=
     map (λ n, bv_extract 0 12 (va `+Z` (Z.of_N n))%bv) (seqN 0 size).
 
-  Definition get_tcoh (regime : Regime) (asid : bv 16) (page_offset : bv 12) (ts : t) : view :=
-    ts.(tcoh) !!! (regime, asid, page_offset).
+  Definition get_tcoh (regime : Regime) (vmid asid : bv 16) (page_offset : bv 12) (ts : t) : view :=
+    ts.(tcoh) !!! (regime, vmid, asid, page_offset).
 
-  Definition update_tcoh (regime : Regime) (asid : bv 16) (page_offset : bv 12) (v : view) (ts : t) : t :=
+  Definition update_tcoh (regime : Regime) (vmid asid : bv 16) (page_offset : bv 12) (v : view) (ts : t) : t :=
     set tcoh
       (partial_alter (λ ov, Some (max v (default 0 ov)))
-        (regime, asid, page_offset)) ts.
+        (regime, vmid, asid, page_offset)) ts.
 
-  Definition update_tcohs (regime : Regime) (asid : bv 16) (page_offsets : list (bv 12)) (v : view) (ts : t) : t :=
-    foldr (λ page_offset, update_tcoh regime asid page_offset v) ts page_offsets.
+  Definition update_tcohs (regime : Regime) (vmid asid : bv 16) (page_offsets : list (bv 12)) (v : view) (ts : t) : t :=
+    foldr (λ page_offset, update_tcoh regime vmid asid page_offset v) ts page_offsets.
 
-  Definition tcohs_before_inv_time (regime : Regime) (asid : bv 16) (page_offsets : list (bv 12))
+  Definition tcohs_before_inv_time (regime : Regime) (vmid asid : bv 16) (page_offsets : list (bv 12))
       (inv_time : option nat) (ts : t) : Prop :=
     match inv_time with
-    | Some inv_t => ∀ page_offset ∈ page_offsets, (get_tcoh regime asid page_offset ts < inv_t)%nat
+    | Some inv_t => ∀ page_offset ∈ page_offsets, (get_tcoh regime vmid asid page_offset ts < inv_t)%nat
     | None => True
     end.
-  #[global] Instance Decision_tcohs_before_inv_time regime asid page_offsets inv_time ts :
-    Decision (tcohs_before_inv_time regime asid page_offsets inv_time ts).
+  #[global] Instance Decision_tcohs_before_inv_time regime vmid asid page_offsets inv_time ts :
+    Decision (tcohs_before_inv_time regime vmid asid page_offsets inv_time ts).
   Proof. unfold_decide. Defined.
 
   (** Updates the forwarding bank for an address. *)
@@ -2208,6 +2871,7 @@ Module TState.
     let ts := ts |> update vcse v |> set levs (LEv.Cse v ::.) in
     ts ← run_tlb (
         mret ();; (* Just to delay the computation if not running *)
+        m ← mget TLB.mode;
         let sctlr1 := default 0%bv (fst <$> read_reg ts SCTLR_EL1) in
         let s1_opt :=
           if bv_extract 0 1 sctlr1 =? 1%bv then
@@ -2227,13 +2891,23 @@ Module TState.
             ttbr0 ← read_sreg_direct ts TTBR0_EL2;
             Some (ttbr0.1, read_sreg_direct ts TTBR1_EL2 |$> fst)
           else None in
-        TLB.fill_cse tid imem mem v s1_opt el2_opt el20_opt) ts;
+        match m with
+        | TLB.Mode_None =>
+            TLB.fill_cse tid imem mem v None None el2_opt el20_opt
+        | TLB.Mode_S1Only =>
+            TLB.fill_cse tid imem mem v s1_opt None el2_opt el20_opt
+        | TLB.Mode_S2Only | TLB.Mode_S1S2 =>
+            vttbr ← othrow "Can't read VTTBR_EL2" $ read_sreg_direct ts VTTBR_EL2;
+            TLB.fill_cse tid imem mem v
+              (if decide (m = TLB.Mode_S1S2) then s1_opt else None)
+              (Some vttbr.1) el2_opt el20_opt
+        end) ts;
     mret ts.
 
-  (** Lookup the TLB for [vpn] in [regime]. For ASID-tagged regimes, only global
-      entries and non-global entries tagged with [asid] are considered. [ttbr0]
-      is the TTBR0 value already read by the instruction, its view is assumed
-      to be included in [tmin_ok] and [tmin_unc]. *)
+  (** Lookup the single-stage TLB for [vpn] in [regime]. For ASID-tagged regimes,
+      only global entries and non-global entries tagged with [asid] are
+      considered. [ttbr0] is the TTBR0 value already read by the instruction,
+      its view is assumed to be included in [tmin_ok] and [tmin_unc]. *)
   Definition tlb_lookup (tid : nat) (imem : memoryMap) (mem : Memory.t) (ts : t)
       (regime : Regime) (ifetch upper : bool) (vpn : pn) (asid : bv 16)
       (ttbr0 : bv 64) (tmin_ok tmin_unc tmax : nat) :
@@ -2262,13 +2936,72 @@ Module TState.
           ptes ← Memory.read_all_pte pte_addr imem mem tmin tmax;
           ptes
           |> filter (λ '(pte, _), ¬ is_tlb_fillable 0%fin pte)
-          (* TODO figure out if top-level invalid entries are concerned by *)
-          (*      invalidation times *)
-          |> map (λ '(pte, vpte), TLB.Result.make ttbr [pte] (tmin ⊔ vpte) tmax None)
+          |> map (λ '(pte, vpte), TLB.Result.make (Some ttbr) [] [pte] (tmin ⊔ vpte) tmax None)
           |> mret
         end |$> List.concat
       else mret []);
     mret (TLB.Result.merge (from_tlb ++ from_lvl0_inv)).
+
+  Definition active_vttbrs (ts : t) (vmid : bv 16) (vttbr : bv 64) : list (bv 64 * view) :=
+    let matched :=
+      default [(vttbr, 0%nat)] (read_sreg_indirect ts VTTBR_EL2)
+      |> filter (λ '(r, _), bv_extract 48 16 r = vmid) in
+    if matched is [] then [(vttbr, 0%nat)] else matched.
+
+  Definition read_lvl0_inv_s2 (imem : memoryMap) (mem : Memory.t)
+      (s1_root : option (bv 64)) (vttbr : bv 64) (ipa_pn : pn)
+      (tmin tmax : nat) : list TLB.Result.t :=
+    if decide (tmax < tmin) then [] else
+    let pa := index_table (ttbr_root_table vttbr) (vpn_level_index 0%fin ipa_pn) in
+    if Memory.read_all_pte pa imem mem tmin tmax is Ok ptes then
+      ptes
+      |> filter (λ '(pte, _), ¬ is_tlb_fillable 0%fin pte)
+      |> map (λ '(pte, vpte),
+          TLB.Result.make s1_root [vttbr] [pte] (tmin ⊔ vpte) tmax None)
+    else [].
+
+  (** Lookup the Stage-2-only TLB for [ipn] under [vmid]. *)
+  Definition tlb_lookup_s2 (tid : nat) (imem : memoryMap) (mem : Memory.t) (ts : t)
+      (ifetch : bool) (ipn : pn) (vmid : bv 16) (vttbr : bv 64)
+      (tmin_ok tmin_unc tmax : nat) :
+    result string (list TLB.Result.t) :=
+    tlb ←@{result string} othrow "TLB lookup, but translation disabled" $ ts.(tlb);
+    let from_tlb := TLB.lookup_s2 tid imem mem tlb ifetch vmid ipn tmin_ok tmin_unc tmax in
+    let from_lvl0_inv :=
+      if decide (tmin_unc ≤ tmax) then
+        active_vttbrs ts vmid vttbr
+        |> map (λ '(r, vr), read_lvl0_inv_s2 imem mem None r ipn (tmin_unc ⊔ vr) tmax)
+        |> List.concat
+      else [] in
+    mret (TLB.Result.merge (from_tlb ++ from_lvl0_inv)).
+
+  (** Lookup the two-stage combined TLB for [vpn] under [(vmid, asid)]. *)
+  Definition tlb_lookup_s1s2 (tid : nat) (imem : memoryMap) (mem : Memory.t) (ts : t)
+      (ifetch : bool) (accdesc : AccessDescriptor) (upper : bool) (vpn : pn)
+      (vmid asid : bv 16) (ttbr0 vttbr : bv 64)
+      (tmin_ok tmin_unc tmax : nat) :
+    result string (list TLB.Result.t) :=
+    tlb ←@{result string} othrow "TLB lookup, but translation disabled" $ ts.(tlb);
+    s1_ttbrs ←@{result string}
+      (if upper then
+        othrow "Can't read TTBR1_EL1, but using negative addresses" $
+          read_sreg_indirect ts TTBR1_EL1
+      else Ok [(ttbr0, 0%nat)]);
+    let vttbrs := active_vttbrs ts vmid vttbr in
+    let from_tlb :=
+      TLB.lookup_s1s2 tid imem mem tlb ifetch accdesc upper vpn vmid asid vttbrs
+        s1_ttbrs tmin_ok tmin_unc tmax in
+    (* Case 6: Stage-2 L0 invalid fault on the Stage-1 L0 root table itself *)
+    let from_s2_root_inv :=
+      if decide (tmin_unc ≤ tmax) then
+        s1_ttbrs |> map (λ '(s1_ttbr, vs1),
+          let s1_root_ipa := ttbr_root_table s1_ttbr in
+          vttbrs |> map (λ '(s2_vttbr, vs2),
+            read_lvl0_inv_s2 imem mem (Some s1_ttbr) s2_vttbr s1_root_ipa
+              (tmin_unc ⊔ vs1 ⊔ vs2) tmax) |> List.concat)
+        |> List.concat
+      else [] in
+    Ok (TLB.Result.merge (from_tlb ++ from_s2_root_inv)).
 
   Definition ets2 (ts : t) : bool :=
     if ts.(tlb) is Some tlb then bool_decide (2 ≤ tlb.(TLB.ets))%N else false.
@@ -2290,13 +3023,18 @@ Module IIS.
       make {
           trans_start : nat;
           trans_end : nat;
-          root : option {ttbr : reg & reg_type ttbr};
+          s1_root : option {ttbr : reg & reg_type ttbr};
+          s2_roots : list (bv 64);
           remaining : list (bv 64)
         }.
 
     Definition pop (tres : t): result string (t * bv 64) :=
       if tres.(remaining) is h :: tl then mret (setv remaining tl tres, h)
       else mthrow "Couldn't pop the next PTE: error in translation assumptions".
+
+    Definition pop_s2_root (tres : t) : result string (t * bv 64) :=
+      if tres.(s2_roots) is h :: tl then mret (setv s2_roots tl tres, h)
+      else mthrow "Couldn't pop the next VTTBR_EL2 root: error in translation assumptions".
   End TransRes.
 
   Record t :=
@@ -2368,15 +3106,19 @@ Definition run_reg_general_read (reg : reg) (racc : reg_acc) :
 
 Definition run_reg_trans_read (reg : reg) (racc : reg_acc)
       (trs : IIS.TransRes.t) :
-    Exec.t TState.t string (reg_type reg * view) :=
+    Exec.t (TState.t * IIS.t) string (reg_type reg * view) :=
   guard_or "Register read during the translation should be implicit"
     (¬ (is_Some racc));;
-  root ← othrow "Could not find the translation root: error in translation assumptions"
-    (trs.(IIS.TransRes.root));
-  if decide (root.T1 = reg) is left eq then
-    mret (ctrans eq root.T2, 0%nat)
+  if decide ((VTTBR_EL2 : Arch.reg) = reg) is left eq then
+    '(ntrs, vttbr) ← mlift $ IIS.TransRes.pop_s2_root trs;
+    msetv (IIS.trs ∘ snd) (Some ntrs);;
+    mret (ctrans eq (vttbr : reg_type VTTBR_EL2), 0%nat)
+  else if (root ← trs.(IIS.TransRes.s1_root);
+           if decide (root.T1 = reg) is left eq then Some (ctrans eq root.T2) else None)
+       is Some val then
+    mret (val, 0%nat)
   else
-    ts ← mGet;
+    ts ← mget fst;
     guard_or ("The register should be strict: " ++ pretty reg)%string (reg ∈ strict_regs);;
     othrow
       ("Register " ++ pretty reg ++ " unmapped; cannot read")%string
@@ -2390,7 +3132,7 @@ Definition run_reg_read (reg : reg) (racc : reg_acc) :
     (* Check if the register is read during the translation *)
     iis ← mget snd;
     if iis.(IIS.trs) is Some trs then
-      Exec.liftSt fst $ run_reg_trans_read reg racc trs
+      run_reg_trans_read reg racc trs
     else
       run_reg_general_read reg racc;
   mset snd $ IIS.add view;;
@@ -2723,22 +3465,35 @@ Definition run_tlbi (viio : view) (tlbi : TLBIInfo) : prom_mon (option view) :=
   guard_or
     "TLBIs in regimes other than EL10, EL2, or EL20 are unsupported"
     (regime = Regime_EL10 ∨ regime = Regime_EL2 ∨ regime = Regime_EL20);;
+  let vmid := tlbi.(TLBIInfo_rec).(TLBIRecord_vmid) in
   let asid := tlbi.(TLBIInfo_rec).(TLBIRecord_asid) in
-  let va := tlbi.(TLBIInfo_rec).(TLBIRecord_address) in
+  let addr := tlbi.(TLBIInfo_rec).(TLBIRecord_address) in
   let last := tlbi.(TLBIInfo_rec).(TLBIRecord_level) =? TLBILevel_Last in
-  let upper := bv_extract 55 1 va =? 1%bv in
-  let vpn := va_to_vpn va in
+  let upper := bv_extract 55 1 addr =? 1%bv in
+  let vpn := va_to_vpn addr in
   ts ← mget PPState.state;
   iis ← mget PPState.iis;
+  (* Note: when the TLBI is VMID-scoped, sail-tiny-arm has already read
+     VTTBR_EL2 via VMID_read(), so its view is already included in IIS.strict. *)
   let vpre := ts.(TState.vcse) ⊔ ts.(TState.vdsb) ⊔ ((*iio*) IIS.strict iis)
               ⊔ viio ⊔ ts.(TState.vspec) in
   '(tlbiev : TLBI.t) ←
     match tlbi.(TLBIInfo_rec).(TLBIRecord_op) with
     | TLBIOp_ALL => mret $ TLBI.All regime tid
-    | TLBIOp_VMALL => mret $ TLBI.All regime tid
-    | TLBIOp_ASID => mret $ TLBI.Asid regime tid asid
-    | TLBIOp_VAA => mret $ TLBI.Vaa regime tid upper vpn last
-    | TLBIOp_VA => mret $ TLBI.Va regime tid asid upper vpn last
+    | TLBIOp_VMALL =>
+        if decide (regime = Regime_EL10) then mret $ TLBI.Vmall TLBI.S1 tid vmid
+        else mret $ TLBI.All regime tid
+    | TLBIOp_VMALLS12 =>
+        guard_or "TLBI VMALLS12 requires Regime_EL10" (regime = Regime_EL10);;
+        mret $ TLBI.Vmall TLBI.S12 tid vmid
+    | TLBIOp_ASID => mret $ TLBI.Asid regime tid vmid asid
+    | TLBIOp_VAA => mret $ TLBI.Vaa regime tid vmid upper vpn last
+    | TLBIOp_VA => mret $ TLBI.Va regime tid vmid asid upper vpn last
+    | TLBIOp_IPAS2 =>
+        guard_or "TLBI IPAS2 requires Regime_EL10" (regime = Regime_EL10);;
+        guard_or "TLBI IPAS2 address out of 48-bit IPA range"
+          (bv_extract 48 8 addr = 0%bv);;
+        mret $ TLBI.Ipa tid vmid vpn last
     | _ => mthrow "Unsupported kind of TLBI"
     end;
   let recipients :=
@@ -2775,15 +3530,16 @@ Definition run_trans_start (trans_start : TranslationStartInfo) : prom_mon () :=
   iis ← mget PPState.iis;
   mem ← mget PPState.mem;
 
+  let accdesc := trans_start.(TranslationStartInfo_accdesc) in
   let ifetch :=
-    trans_start.(TranslationStartInfo_accdesc).(AccessDescriptor_acctype) =?
-    AccessType_IFETCH in
+    accdesc.(AccessDescriptor_acctype) =? AccessType_IFETCH in
   let ets2 := TState.ets2 ts in
   let vpre_t := ts.(TState.vcse) ⊔ IIS.strict iis ⊔
                  (view_if (ets2 && (negb ifetch)) ts.(TState.vdsb)) in
   let vpre_inv :=
       vpre_t ⊔ view_if ets2 (ts.(TState.vwr) ⊔ ts.(TState.vrd)) in
   let vmax_t := pred (TState.min_promise (length mem) ts) in
+  let vmid := trans_start.(TranslationStartInfo_vmid) in
   let asid := trans_start.(TranslationStartInfo_asid) in
   let va : bv 64 := trans_start.(TranslationStartInfo_va) in
   let size := Z.to_N trans_start.(TranslationStartInfo_size) in
@@ -2793,61 +3549,94 @@ Definition run_trans_start (trans_start : TranslationStartInfo) : prom_mon () :=
   (* If the translation must happen after a pending promise of this thread, it
      means this execution cannot fulfill that promise, hence can be discarded *)
   guard_discard (vpre_t ≤ vmax_t);;
+  tlb ← othrow "Translation started, but translation disabled" ts.(TState.tlb);
 
+  let read_checked_ttbr (r : register_bitvector_64) (tag : bv 16) (err : string)
+      : prom_mon (bv 64) :=
+    '(v, _) ← Exec.liftSt (PPState.state ×× PPState.iis) $
+      (read_sreg_indirect r None : Exec.t _ _ (bv 64 * view));
+    guard_or err (tag = bv_extract 48 16 v);;
+    mret v in
+  let choose_trans_res (err : string) (reg_ttbr_opt : option reg)
+      (tlb_results : list TLB.Result.t) : prom_mon (IIS.TransRes.t * option nat) :=
+    guard_or err (tlb_results = [] → vmax_t < vpre_inv);;
+    tlb_result ← mchoosel tlb_results;
+    root ←
+      if reg_ttbr_opt is Some reg_ttbr then
+        val_ttbr ← othrow "Unexpected TTBR value type"
+          (s1r ← tlb_result.(TLB.Result.s1_root); val_to_regval reg_ttbr s1r);
+        mret (Some $ existT reg_ttbr val_ttbr)
+      else mret None;
+    mret (
+      IIS.TransRes.make
+        tlb_result.(TLB.Result.tstart)
+        tlb_result.(TLB.Result.tend)
+        root
+        tlb_result.(TLB.Result.s2_roots)
+        tlb_result.(TLB.Result.path),
+      tlb_result.(TLB.Result.inv_time)) in
   let lookup_single (upper : bool) (ttbr0_reg : register_bitvector_64)
       (check_asid : bool) (tag : bv 16) : prom_mon (IIS.TransRes.t * option nat) :=
     reg_ttbr ← mlift $ root_ttbr regime upper;
-    let vpn := va_to_vpn va in
     '(ttbr0, _) ← Exec.liftSt (PPState.state ×× PPState.iis) $
       (read_sreg_indirect ttbr0_reg None : Exec.t _ _ (bv 64 * view));
     (if check_asid then
        guard_or' ("Translation ASID does not match the " ++ pretty (ttbr0_reg : reg) ++ " value read")%string
          (tag = bv_extract 48 16 ttbr0)
      else mret ());;
-    tlb_results ← mlift $ TState.tlb_lookup tid imem mem ts regime ifetch upper vpn
-      tag ttbr0 vpre_t vpre_inv vmax_t;
-    (* The only valid reason for tlb_result to be empty, is if the only
-       possibility was to fault but a fault is impossible with the current
-       promising context, otherwise this means the page tables are not set up
-       properly *)
-    guard_or ("Can't translate address " ++ pretty va)%string
-      (tlb_results = [] → vmax_t < vpre_inv);;
-    tlb_result ← mchoosel tlb_results;
-    val_ttbr ← othrow
-      "Unexpected TTBR value type"
-        (val_to_regval reg_ttbr tlb_result.(TLB.Result.ttbr));
-    let root := Some $ existT reg_ttbr val_ttbr in
-    mret (
-      IIS.TransRes.make
-        tlb_result.(TLB.Result.tstart)
-        tlb_result.(TLB.Result.tend)
-        root
-        tlb_result.(TLB.Result.path),
-      tlb_result.(TLB.Result.inv_time)) in
-  let empty_res := (IIS.TransRes.make vpre_t vmax_t None [], None) in
+    tlb_results ← mlift $ TState.tlb_lookup tid imem mem ts regime ifetch upper
+      (va_to_vpn va) tag ttbr0 vpre_t vpre_inv vmax_t;
+    choose_trans_res ("Can't translate address " ++ pretty va)%string
+      (Some reg_ttbr) tlb_results in
+  let empty_res := (IIS.TransRes.make vpre_t vmax_t None [] [], None) in
 
   trans_res ←
     match regime with
-    | Regime_EL10 =>
-        if is_upper_va va is Some upper then
-          lookup_single upper TTBR0_EL1 true asid
-        else mret empty_res
-    | Regime_EL20 =>
-        if is_upper_va va is Some upper then
-          lookup_single upper TTBR0_EL2 true asid
-        else mret empty_res
     | Regime_EL2 =>
         if is_upper_va va is Some false then
           guard_or "Non-zero ASID in Regime_EL2" (asid = 0%bv);;
           lookup_single false TTBR0_EL2 false 0%bv
         else mret empty_res
+    | Regime_EL20 =>
+        if is_upper_va va is Some upper then
+          lookup_single upper TTBR0_EL2 true asid
+        else mret empty_res
+    | Regime_EL10 =>
+        match tlb.(TLB.mode) with
+        | TLB.Mode_None =>
+            mthrow "EL1&0 translation started, but EL1&0 Stage 1 and Stage 2 are disabled"
+        | TLB.Mode_S1Only =>
+            if is_upper_va va is Some upper then
+              lookup_single upper TTBR0_EL1 true asid
+            else mret empty_res
+        | TLB.Mode_S2Only =>
+            vttbr ← read_checked_ttbr VTTBR_EL2 vmid
+              "Translation VMID does not match the VTTBR_EL2 value read";
+            if bv_extract 48 16 va =? 0%bv then
+              tlb_results ← mlift $ TState.tlb_lookup_s2 tid imem mem ts ifetch
+                (va_to_vpn va) vmid vttbr vpre_t vpre_inv vmax_t;
+              choose_trans_res ("Can't translate IPA " ++ pretty va)%string None tlb_results
+            else mret empty_res
+        | TLB.Mode_S1S2 =>
+            vttbr ← read_checked_ttbr VTTBR_EL2 vmid
+              "Translation VMID does not match the VTTBR_EL2 value read";
+            if is_upper_va va is Some upper then
+              reg_ttbr ← mlift $ root_ttbr regime upper;
+              ttbr0 ← read_checked_ttbr TTBR0_EL1 asid
+                "Translation ASID does not match the TTBR0_EL1 value read";
+              tlb_results ← mlift $ TState.tlb_lookup_s1s2 tid imem mem ts ifetch
+                accdesc upper (va_to_vpn va) vmid asid ttbr0 vttbr vpre_t vpre_inv vmax_t;
+              choose_trans_res ("Can't translate address " ++ pretty va)%string
+                (Some reg_ttbr) tlb_results
+            else mret empty_res
+        end
     | _ => mthrow "Unsupported translation regime"
     end;
   let '(tres, inv_time) := trans_res in
   let page_offsets := TState.va_page_offsets va size in
-  guard_discard (TState.tcohs_before_inv_time regime asid page_offsets inv_time ts);;
+  guard_discard (TState.tcohs_before_inv_time regime vmid asid page_offsets inv_time ts);;
   mset PPState.state $
-    TState.update_tcohs regime asid page_offsets tres.(IIS.TransRes.trans_start);;
+    TState.update_tcohs regime vmid asid page_offsets tres.(IIS.TransRes.trans_start);;
   mset PPState.iis $ IIS.set_trs tres;;
   mset PPState.iis $ IIS.set_inv_time inv_time.
 
@@ -3215,13 +4004,110 @@ Section BBM.
       (λ lvl pte, bool_decide (allow_write lvl pte))
       stlb.
 
-  (** Check the multi-TLB container for BBM violations, returning true if there
-      is one. *)
+  (** Check a Stage-2 [VATLB.t] for BBM violations. *)
+  Definition check_s2_vatlb (vatlb : VATLB.t) : result string bool :=
+    check_vatlb_with false
+      (λ p1 p2, s2_mem_attr p1 =? s2_mem_attr p2)
+      (λ _ pte, bool_decide (s2_allow_write pte))
+      vatlb.
+
+  (** Check a Stage-2 sub-TLB for BBM violations. *)
+  Definition check_s2_stage_tlb (stlb : StageTLB.t) : result string bool :=
+    check_stage_tlb
+      (λ p1 p2, s2_mem_attr p1 =? s2_mem_attr p2)
+      (λ _ pte, bool_decide (s2_allow_write pte))
+      stlb.
+
+  (** ** Two-stage BBM helpers *)
+
+  (** Collect all Stage-2 entries from [s2tlb] together with all Stage-2 walks
+      embedded inside [combtlb] ([steps] and [tail_s2]). *)
+  Definition collect_all_s2_for_bbm (s2tlb : VATLB.t) (combtlb : CombTLB.t) : VATLB.t :=
+    let ins (fe2 : FE.t) (evs : Entry.events) (acc : VATLB.t) : VATLB.t :=
+      VATLB.alter_entries (FE.ctxt fe2) (λ l, (FE.entry fe2, evs) :: l) acc in
+    foldl (λ acc '(_, entries),
+        foldl (λ acc '(ce, evs),
+            let acc := foldl (λ acc '(fe2, _), ins fe2 evs acc) acc ce.(CombEntry.steps) in
+            if ce.(CombEntry.tail_s2) is Some fe2 then ins fe2 evs acc else acc)
+          acc entries)
+      s2tlb (CombTLB.entries_by_ctxt combtlb).
+
+  (** Check whether two Stage-1 descriptors in the same combined Stage-1 context
+      [(vmid, upper, lvl, vap, asid)] conflict before [tmax] included. *)
+  Definition is_comb_s1_bbm_violation (tmax : nat)
+      (lvl : Level) (e1 e2 : CombEntry.t)
+      (evs1 evs2 : Entry.events) : result string bool :=
+    let pte1 := CombEntry.pte e1 in
+    let pte2 := CombEntry.pte e2 in
+    is_leaf_bbm_violation tmax lvl pte1 pte2 evs1 evs2
+      (λ p1 p2, attr_idx p1 =? attr_idx p2)
+      (λ intervals oa1 oa2,
+        if decide (allow_write lvl pte1 ∨ allow_write lvl pte2) then mret true
+        else
+          (* Read-only Stage-1 remapping: check whether the translated
+             final PAs differ in contents during overlapping intervals. *)
+          match e1.(CombEntry.tail_s2), e2.(CombEntry.tail_s2) with
+          | Some fe2_1, Some fe2_2 =>
+              if decide (FE.is_leaf fe2_1 ∧ FE.is_leaf fe2_2) then
+                let pa_pn1 :=
+                  leaf_output_pn (FE.lvl fe2_1) (FE.pte fe2_1)
+                    (pa_to_pn (prefix_to_pa lvl oa1)) in
+                let pa_pn2 :=
+                  leaf_output_pn (FE.lvl fe2_2) (FE.pte fe2_2)
+                    (pa_to_pn (prefix_to_pa lvl oa2)) in
+                if decide (pa_pn1 = pa_pn2) then mret false
+                else mem_contents_diff_in intervals 3%fin pa_pn1 pa_pn2
+              else mret false
+          | _, _ => mret false
+          end).
+
+  (** Check [combtlb] for Stage-1 BBM conflicts (same-level, cross-level block
+      vs page, and global vs non-global) within each VMID. *)
+  Definition check_combtlb (combtlb : CombTLB.t) : result string bool :=
+    let tmax := length mem in
+    let ebk := CombTLB.entries_by_ctxt combtlb in
+    let key_parent (k : S1Key.t) (plvl : Level) (asid : option (bv 16)) : S1Key.t :=
+      S1Key.of_ctxt (S1Key.vmid k) (ctxt_parent (S1Key.to_ctxt k) plvl asid) in
+    for (k, entries) in ebk do
+      let lvl := S1Key.lvl k in
+      let asid := S1Key.asid k in
+      check_bbm_bucket entries
+        (is_comb_s1_bbm_violation tmax lvl)
+        (λ e, bool_decide (is_final lvl (CombEntry.pte e)))
+        (λ evs, ∃ plvl : Level, plvl < lvl ∧
+          ∃ '(pe, pevs) ∈ CombTLB.get (key_parent k plvl asid) combtlb,
+            is_final plvl (CombEntry.pte pe) ∧ time_overlaps tmax evs pevs = true)
+        (λ evs, is_Some asid ∧
+          ∃ glvl : Level, glvl ≤ lvl ∧
+            ∃ '(ge, gevs) ∈ CombTLB.get (key_parent k glvl None) combtlb,
+              time_overlaps tmax evs gevs = true)
+        (λ evs, is_Some asid ∧
+          ∃ '(gk, gentries) ∈ ebk,
+            S1Key.vmid gk = S1Key.vmid k ∧
+            S1Key.asid gk = None ∧
+            lvl < S1Key.lvl gk ∧
+            Ctxt.nd (ctxt_parent (S1Key.to_ctxt gk) lvl None) =
+              NDCtxt.make (S1Key.upper k) (S1Key.vap k) None ∧
+            ∃ '(ge, gevs) ∈ gentries, time_overlaps tmax evs gevs = true)
+    end |$> List.existsb id.
+
+  (** Check the multi-TLB container for BBM violations across EL1&0 (per
+      [mode]), EL2, and EL2&0 sub-TLBs, returning true if there is one. *)
   Definition check_tlb (tlb : TLB.t) : result string bool :=
-    b1 ← check_s1_stage_tlb tlb.(TLB.s1);
-    if (b1 : bool) then mret true else
-    b2 ← check_s1_stage_tlb tlb.(TLB.el2);
-    if (b2 : bool) then mret true else
+    el10_viol ←
+      (match tlb.(TLB.mode) with
+       | TLB.Mode_None => mret false
+       | TLB.Mode_S1Only => check_s1_stage_tlb tlb.(TLB.s1)
+       | TLB.Mode_S2Only => check_s2_stage_tlb tlb.(TLB.s2)
+       | TLB.Mode_S1S2 =>
+           let all_s2 := collect_all_s2_for_bbm tlb.(TLB.s2).(StageTLB.vatlb) tlb.(TLB.combtlb) in
+           s2_viol ← check_s2_vatlb all_s2;
+           if (s2_viol : bool) then mret true
+           else check_combtlb tlb.(TLB.combtlb)
+       end);
+    if (el10_viol : bool) then mret true else
+    el2_viol ← check_s1_stage_tlb tlb.(TLB.el2);
+    if (el2_viol : bool) then mret true else
     check_s1_stage_tlb tlb.(TLB.el20).
 
 End BBM.
