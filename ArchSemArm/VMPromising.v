@@ -53,9 +53,10 @@ Import (hints) UMPromising.
 (** The goal of this module is to define a Virtual-memory promising model with
     mixed-size support on top of the ArchSem interface.
 
-    Currently this model only supports EL0 and EL1 with a single stage of
-    translation. Translation configuration is hard-coded to be VMSA-64 with 4KB
-    granule and 48 bits in and out. The model is parametric on the ETS level
+    This model supports EL0, EL1, and EL2 with single-stage translation in the
+    EL1&0, EL2, and EL2&0 (VHE) regimes. Translation configuration is hard-coded
+    to be VMSA-64 with 4KB granule and 48 bits in and out. The model is
+    parametric on the ETS level.
 
 
     In addition we assume:
@@ -93,29 +94,37 @@ Definition pn_to_pa (p : pn) : address :=
 
 Module TLBI.
   Inductive t :=
-  | All (tid : nat)
-  | Asid (tid : nat) (asid : bv 16)
-  | Va (tid : nat) (asid : bv 16) (upper : bool) (vpn : pn) (last : bool)
-  | Vaa (tid : nat) (upper : bool) (vpn : pn) (last : bool).
+  | All (regime : Regime) (tid : nat)
+  | Asid (regime : Regime) (tid : nat) (asid : bv 16)
+  | Va (regime : Regime) (tid : nat) (asid : bv 16) (upper : bool) (vpn : pn) (last : bool)
+  | Vaa (regime : Regime) (tid : nat) (upper : bool) (vpn : pn) (last : bool).
 
   #[global] Instance dec : EqDecision t.
   solve_decision.
   Defined.
 
+  Definition regime (tlbi : t) : Regime :=
+    match tlbi with
+    | All r _ => r
+    | Asid r _ _ => r
+    | Va r _ _ _ _ _ => r
+    | Vaa r _ _ _ _ => r
+    end.
+
   Definition tid (tlbi : t) : nat :=
     match tlbi with
-    | All tid => tid
-    | Asid tid _ => tid
-    | Va tid _ _ _ _ => tid
-    | Vaa tid _ _ _ => tid
+    | All _ tid => tid
+    | Asid _ tid _ => tid
+    | Va _ tid _ _ _ _ => tid
+    | Vaa _ tid _ _ _ => tid
     end.
 
   Definition asid_opt (tlbi : t) : option (bv 16) :=
     match tlbi with
-    | All _ => None
-    | Asid _ asid => Some asid
-    | Va _ asid _ _ _ => Some asid
-    | Vaa _ _ _ _ => None
+    | All _ _ => None
+    | Asid _ _ asid => Some asid
+    | Va _ _ asid _ _ _ => Some asid
+    | Vaa _ _ _ _ _ => None
     end.
 
   Definition asid (tlbi : t) : bv 16 :=
@@ -123,20 +132,20 @@ Module TLBI.
 
   Definition vpn_opt (tlbi : t) : option pn :=
     match tlbi with
-    | All _ => None
-    | Asid _ _ => None
-    | Va _ _ _ vpn _ => Some vpn
-    | Vaa _ _ vpn _ => Some vpn
+    | All _ _ => None
+    | Asid _ _ _ => None
+    | Va _ _ _ _ vpn _ => Some vpn
+    | Vaa _ _ _ vpn _ => Some vpn
     end.
 
   Definition vpn (tlbi : t) : pn := default 0%bv (vpn_opt tlbi).
 
   Definition last_opt (tlbi : t) : option bool :=
     match tlbi with
-    | All _ => None
-    | Asid _ _ => None
-    | Va _ _ _ _ last => Some last
-    | Vaa _ _ _ last => Some last
+    | All _ _ => None
+    | Asid _ _ _ => None
+    | Va _ _ _ _ _ last => Some last
+    | Vaa _ _ _ _ last => Some last
     end.
 
   Definition last (tlbi : t) : bool :=
@@ -144,10 +153,10 @@ Module TLBI.
 
   Definition upper_opt (tlbi : t) : option bool :=
     match tlbi with
-    | All _ => None
-    | Asid _ _ => None
-    | Va _ _ upper _ _ => Some upper
-    | Vaa _ upper _ _ => Some upper
+    | All _ _ => None
+    | Asid _ _ _ => None
+    | Va _ _ _ upper _ _ => Some upper
+    | Vaa _ _ upper _ _ => Some upper
     end.
 End TLBI.
 
@@ -356,6 +365,9 @@ Definition relaxed_regs : gset reg :=
        TTBR0_EL3;
        TTBR1_EL1;
        TTBR1_EL2;
+       TCR_EL2;
+       SCTLR_EL2;
+       HCR_EL2;
        VBAR_EL1;
        VBAR_EL2;
        VBAR_EL3;
@@ -601,17 +613,24 @@ Definition next_table (pte : bv 64) : pn := bv_extract 12 36 pte.
 
 (** ** Translation register root helpers *)
 
-(** For the supported EL10 A1=0 configuration, TTBR0_EL1 provides the ASID
-    tag even when TTBR1_EL1 provides the page-table root. *)
+(** For the supported A1=0 configuration, TTBR0_EL1/TTBR0_EL2 provides the ASID
+    tag even when TTBR1_EL1/TTBR1_EL2 provides the page-table root. *)
 Definition asid_ttbr_of_root_ttbr (reg_ttbr : reg) : reg :=
-  if decide (reg_ttbr = TTBR1_EL1) then TTBR0_EL1 else reg_ttbr.
+  if decide (reg_ttbr = TTBR1_EL1) then TTBR0_EL1
+  else if decide (reg_ttbr = TTBR1_EL2) then TTBR0_EL2
+  else reg_ttbr.
 
-(** Get the active root TTBR in a certain regime (must be EL10 for now)*)
+(** Get the active root TTBR in a supported Stage-1 regime *)
 Definition root_ttbr (regime : Regime) (upper : bool) : result string reg :=
   match regime with
   | Regime_EL10 =>
       if upper then mret (TTBR1_EL1 : reg) else mret (TTBR0_EL1 : reg)
-  | _ => mthrow "The model does not support regimes other than EL10"
+  | Regime_EL20 =>
+      if upper then mret (TTBR1_EL2 : reg) else mret (TTBR0_EL2 : reg)
+  | Regime_EL2 =>
+      if upper then mthrow "Upper VA range not supported in Regime_EL2"
+      else mret (TTBR0_EL2 : reg)
+  | _ => mthrow "The model only supports Regime_EL10, Regime_EL2, and Regime_EL20"
   end.
 
 (** Give the page number of the root level 0 table from the TTBR value *)
@@ -1313,15 +1332,22 @@ Module TLB.
   Export (hints) StageTLB.
 
   (** ** Multi-TLB container *)
-  (** Top-level per-thread TLB holding independent [StageTLB.t] sub-TLBs
-      together with shared immutable memory metadata ([pte_present]) and
-      architecture configuration ([ets]). Currently holds the Stage-1 EL1&0
-      sub-TLB ([s1]); future Stage-1 regimes (e.g. EL2) and Stage-2 TLBs plug
-      in as additional sub-TLB fields. *)
+  (** Top-level per-thread TLB holding independent [StageTLB.t] sub-TLBs for
+      Stage-1 EL1&0 ([s1]), Stage-1 non-VHE EL2 ([el2]), and Stage-1 VHE EL2&0
+      ([el20]), together with shared immutable memory metadata ([pte_present])
+      and architecture configuration ([ets]). *)
   Record t :=
     make {
         (** Stage-1 EL1&0 sub-TLB. *)
         s1 : StageTLB.t;
+
+        (** Stage-1 EL2 (non-VHE) sub-TLB: [has_global = false], [upper = false],
+            [tag = 0%bv]. *)
+        el2 : StageTLB.t;
+
+        (** Stage-1 EL2&0 (VHE) sub-TLB: [has_global = true], ASID-tagged from
+            [TTBR0_EL2]. *)
+        el20 : StageTLB.t;
 
         (** Map from physical page numbers to the list of 8-byte aligned addresses
             that are present in memory. This is immutable during execution. *)
@@ -1333,7 +1359,7 @@ Module TLB.
       }.
 
   #[global] Instance eta : Settable _ :=
-    settable! make <s1; pte_present; ets>.
+    settable! make <s1; el2; el20; pte_present; ets>.
 
   (** Compute the [pte_present] field from the initial memory: for each physical
       page, the list of 8-byte slots of that page (identified by their index in
@@ -1394,20 +1420,32 @@ Module TLB.
     Section TLBFillTime.
       Context (time : nat).
 
-      (** Fill all entries reachable from Stage-1 roots at [time]. *)
-      Definition fill_from_roots (asid_roots : list StageTLB.root) : tlb_mon () :=
-        run_stage s1 (λ present, StageTLB.fill_from_roots imem mem present time asid_roots).
+      (** Fill all entries reachable from the given regime roots at [time]. *)
+      Definition fill_from_roots
+          (s1_roots el2_roots el20_roots : list StageTLB.root) : tlb_mon () :=
+        (if is_emptyb s1_roots then mret ()
+         else run_stage s1 (λ present, StageTLB.fill_from_roots imem mem present time s1_roots));;
+        (if is_emptyb el2_roots then mret ()
+         else run_stage el2 (λ present, StageTLB.fill_from_roots imem mem present time el2_roots));;
+        (if is_emptyb el20_roots then mret ()
+         else run_stage el20 (λ present, StageTLB.fill_from_roots imem mem present time el20_roots)).
 
-      (** Update the TLB for the write that is present at [time] based on the
-          provided context roots (asid, root, upper). This assumes that [write]
-          is indeed the event that happened at [time] *)
-      Definition fill_write (asid_roots : list StageTLB.root)
+      (** Update all active sub-TLBs for the write that is present at [time]
+          based on the provided context roots. This assumes that [write] is
+          indeed the event that happened at [time]. *)
+      Definition fill_write
+          (s1_roots el2_roots el20_roots : list StageTLB.root)
           (write : Msg.t) : tlb_mon () :=
         let addr := Msg.addr write in
         let page := pa_to_pn addr in
         guard_or "SCA write across pages"
           (page = pa_to_pn (addr_addN addr (N.pred (Msg.size write))));;
-        run_stage s1 (λ present, StageTLB.fill_write imem mem present time asid_roots page).
+        (if is_emptyb s1_roots then mret ()
+         else run_stage s1 (λ present, StageTLB.fill_write imem mem present time s1_roots page));;
+        (if is_emptyb el2_roots then mret ()
+         else run_stage el2 (λ present, StageTLB.fill_write imem mem present time el2_roots page));;
+        (if is_emptyb el20_roots then mret ()
+         else run_stage el20 (λ present, StageTLB.fill_write imem mem present time el20_roots page)).
 
       (** Decide if a full entry is affected by an invalidation by asid *)
       Definition affects_asid (asid : bv 16) (fe : FE.t) : Prop :=
@@ -1427,39 +1465,68 @@ Module TLB.
         Decision (affects_va upper vpn last fe).
       Proof. unfold_decide. Defined.
 
-      (** Decide if TLBI instruction affects a given Stage-1 full entry *)
+      (** Decide if TLBI instruction affects a given ASID-tagged Stage-1 entry
+          ([Regime_EL10] or [Regime_EL20]). *)
       Definition affects (tlbi : TLBI.t) (fe : FE.t): Prop :=
         match tlbi with
-        | TLBI.All tid => True
-        | TLBI.Va tid asid upper vpn last =>
+        | TLBI.All _ _ => True
+        | TLBI.Va _ _ asid upper vpn last =>
           (FE.asid fe = None ∨ affects_asid asid fe)
           ∧ affects_va upper vpn last fe
-        | TLBI.Asid tid asid => affects_asid asid fe
-        | TLBI.Vaa tid upper vpn last => affects_va upper vpn last fe
+        | TLBI.Asid _ _ asid => affects_asid asid fe
+        | TLBI.Vaa _ _ upper vpn last => affects_va upper vpn last fe
         end.
       Instance Decision_affects (tlbi : TLBI.t) (fe : FE.t):
         Decision (affects tlbi fe).
       Proof. unfold_decide. Defined.
 
+      (** Decide if TLBI instruction affects a non-VHE [Regime_EL2] entry.
+          [Regime_EL2] has no ASID and only lower-VA entries ([upper = false]). *)
+      Definition affects_el2 (tlbi : TLBI.t) (fe : FE.t) : Prop :=
+        match tlbi with
+        | TLBI.All _ _ => True
+        | TLBI.Va _ _ _ _ vpn last => affects_va false vpn last fe
+        | TLBI.Vaa _ _ _ vpn last => affects_va false vpn last fe
+        | TLBI.Asid _ _ _ => False
+        end.
+      Instance Decision_affects_el2 (tlbi : TLBI.t) (fe : FE.t) :
+        Decision (affects_el2 tlbi fe).
+      Proof. unfold_decide. Defined.
+
       (** Updates the TLB for the TLBI that is present at [time] based on the
-          provided context roots (asid, root, upper). This assumes that [tlbi]
-          is indeed the event that happened at [time] and that the current
-          thread is the recipient. *)
-      Definition fill_tlbi (asid_roots : list StageTLB.root)
+          provided context roots. Dispatches exclusively to the target regime's
+          sub-TLB so invalidations never leak across regimes. *)
+      Definition fill_tlbi
+          (s1_roots el2_roots el20_roots : list StageTLB.root)
           (tlbi : TLBI.t) : tlb_mon () :=
-        run_stage s1 (λ present,
-          StageTLB.invalidate_tlbi imem mem present time asid_roots
-            (TLBI.tid tlbi) (TLBI.last tlbi) (affects tlbi)).
+        match TLBI.regime tlbi with
+        | Regime_EL10 =>
+            run_stage s1 (λ present,
+              StageTLB.invalidate_tlbi imem mem present time s1_roots
+                (TLBI.tid tlbi) (TLBI.last tlbi) (affects tlbi))
+        | Regime_EL2 =>
+            run_stage el2 (λ present,
+              StageTLB.invalidate_tlbi imem mem present time el2_roots
+                (TLBI.tid tlbi) (TLBI.last tlbi) (affects_el2 tlbi))
+        | Regime_EL20 =>
+            run_stage el20 (λ present,
+              StageTLB.invalidate_tlbi imem mem present time el20_roots
+                (TLBI.tid tlbi) (TLBI.last tlbi) (affects tlbi))
+        | _ => mthrow "Unsupported TLBI regime"
+        end.
 
       (** Updates the TLB for the event that is present at [time] based on the
-          provided context roots (asid, root, upper). This assumes that [ev] is
-          indeed the event that happened at [time] *)
-      Definition fill_event (asid_roots : list StageTLB.root)
+          provided context roots. This assumes that [ev] is indeed the event
+          that happened at [time]. *)
+      Definition fill_event
+          (s1_roots el2_roots el20_roots : list StageTLB.root)
           (ev : Ev.t) : tlb_mon () :=
         match ev with
-        | Ev.Msg msg => fill_write asid_roots msg
+        | Ev.Msg msg => fill_write s1_roots el2_roots el20_roots msg
         | Ev.Tlbi tlbi recipient _ =>
-            if decide (tid = recipient) then fill_tlbi asid_roots tlbi else mret ()
+            if decide (tid = recipient) then
+              fill_tlbi s1_roots el2_roots el20_roots tlbi
+            else mret ()
         end.
     End TLBFillTime.
 
@@ -1470,72 +1537,104 @@ Module TLB.
         In theory given a local event list and a memory history, the TLB value
         should be the same (except maybe for some entries with empty event
         lists). In other words the context functions [fill_cse] and
-        [fill_asid_root] should commute with [fill_promise] (as long as the time
+        [fill_stage_root] should commute with [fill_promise] (as long as the time
         of the first two is before the end of memory). This fact has not been
         proven though. *)
 
     (** Load [tmin..tmax], activating roots after the event at their timestamp.
         Assumes the TLB is loaded up to [tmin] excluded and [length mem = tmax]. *)
-    Fixpoint fill_from_btw (asid_roots : list (StageTLB.root * nat))
+    Fixpoint fill_from_btw
+        (s1_roots el2_roots el20_roots : list (StageTLB.root * nat))
         (tmin tmax : nat) (mem : Memory.t) : tlb_mon () :=
       if decide (tmax < tmin) then mret () else
       if tmax is S ntmax then
         if mem is ev :: nmem then
-          let active := filter (λ '(_, time), time < tmax) asid_roots in
-          let added := filter (λ '(_, time), time = tmax) asid_roots in
-          fill_from_btw active tmin ntmax nmem;;
-          fill_event tmax active.*1 ev;;
-          fill_from_roots tmax added.*1
+          let active_s1 := filter (λ '(_, time), time < tmax) s1_roots in
+          let added_s1 := filter (λ '(_, time), time = tmax) s1_roots in
+          let active_el2 := filter (λ '(_, time), time < tmax) el2_roots in
+          let added_el2 := filter (λ '(_, time), time = tmax) el2_roots in
+          let active_el20 := filter (λ '(_, time), time < tmax) el20_roots in
+          let added_el20 := filter (λ '(_, time), time = tmax) el20_roots in
+          fill_from_btw active_s1 active_el2 active_el20 tmin ntmax nmem;;
+          fill_event tmax active_s1.*1 active_el2.*1 active_el20.*1 ev;;
+          fill_from_roots tmax added_s1.*1 added_el2.*1 added_el20.*1
         else mthrow "fill_from_btw: Invalid precondition"
       else mthrow "fill_from_btw: Invalid precondition".
 
     (** Load from [time] to the end of memory.
         Assumes the TLB is loaded up to [time] excluded. *)
-    Definition fill_from (asid_roots : list (StageTLB.root * nat))
+    Definition fill_from
+        (s1_roots el2_roots el20_roots : list (StageTLB.root * nat))
         (time : nat) : tlb_mon () :=
-      fill_from_btw asid_roots time (length mem) mem.
+      fill_from_btw s1_roots el2_roots el20_roots time (length mem) mem.
 
     (** Rolls back to how the TLB was just after processing memory event [time] *)
     Definition roll_back (time : nat) : tlb_mon () :=
-      run_stage s1 (λ _, StageTLB.roll_back time).
+      run_stage s1 (λ _, StageTLB.roll_back time);;
+      run_stage el2 (λ _, StageTLB.roll_back time);;
+      run_stage el20 (λ _, StageTLB.roll_back time).
+
+    Definition asid_roots_of_ttbrs (time : nat)
+        (ttbrs : option (bv 64 * option (bv 64))) : list (StageTLB.root * nat) :=
+      if ttbrs is Some (ttbr0, ttbr1) then
+        let asid := bv_extract 48 16 ttbr0 in
+        if ttbr1 is Some ttbr1
+        then [((asid, ttbr0, false), time); ((asid, ttbr1, true), time)]
+        else [((asid, ttbr0, false), time)]
+      else [].
 
     (** Applies the effect of a CSE to the TLB, with the post-CSE values of
-        TTBRs *)
-    Definition fill_cse (time : nat) (ttbr0 : bv 64) (ttbr1 : option (bv 64)) :
-      tlb_mon () :=
+        Stage-1 EL1&0, EL2, and EL2&0 TTBRs. *)
+    Definition fill_cse (time : nat)
+        (s1_ttbrs : option (bv 64 * option (bv 64)))
+        (el2_ttbr0 : option (bv 64))
+        (el20_ttbrs : option (bv 64 * option (bv 64))) : tlb_mon () :=
       (* We have to roll_back the TLB to before the CSE and then reload with the
          new context. The fact that we are doing a CSE at timestamp [time]
          proves that none of the entry we are rolling back were actually used
          po-before the CSE *)
       roll_back time;;
-      let asid := bv_extract 48 16 ttbr0 in
-      let asid_roots' :=
-        (** If the TTBR1 doesn't exist, we just don't use the upper address
-            space. *)
-        if ttbr1 is Some ttbr1
-        then [(asid, ttbr0, false, time); (asid, ttbr1, true, time)]
-        else [(asid, ttbr0, false, time)]
-      in
-      msetv (StageTLB.roots ∘ s1) asid_roots';;
-      fill_from asid_roots' (S time).
+      let s1_roots' := asid_roots_of_ttbrs time s1_ttbrs in
+      let el2_roots' :=
+        if el2_ttbr0 is Some ttbr0 then [((0%bv, ttbr0, false), time)] else [] in
+      let el20_roots' := asid_roots_of_ttbrs time el20_ttbrs in
+      msetv (StageTLB.roots ∘ s1) s1_roots';;
+      msetv (StageTLB.roots ∘ el2) el2_roots';;
+      msetv (StageTLB.roots ∘ el20) el20_roots';;
+      fill_from s1_roots' el2_roots' el20_roots' (S time).
 
-    (** Adds a new root context to the TLB at time [time] (which means that new
-        context is visible after that [time]). This is done by system register
+    (** Adds a new root context to a sub-TLB at time [time] (which means that
+        the new context is visible after [time]). Done by system register
         writes. *)
-    Definition fill_asid_root (asid_root : StageTLB.root) (time : nat) :
-        tlb_mon () :=
+    Definition fill_stage_root (proj : t → StageTLB.t) {_ : Setter proj}
+        (r : StageTLB.root) (time : nat) : tlb_mon () :=
       (* TLBIs can affect every root, so roll back and refill them together. *)
       roll_back time;;
-      mset (StageTLB.roots ∘ s1) ((asid_root, time)::.);;
-      fill_from_roots time [asid_root];;
-      roots ← mget (StageTLB.roots ∘ s1);
-      fill_from roots (S time).
+      mset (StageTLB.roots ∘ proj) ((r, time)::.);;
+      run_stage proj (λ present, StageTLB.fill_from_roots imem mem present time [r]);;
+      sr1 ← mget (StageTLB.roots ∘ s1);
+      sel2 ← mget (StageTLB.roots ∘ el2);
+      sel20 ← mget (StageTLB.roots ∘ el20);
+      fill_from sr1 sel2 sel20 (S time).
+
+    Definition fill_asid_root (asid_root : StageTLB.root) (time : nat) :
+        tlb_mon () :=
+      fill_stage_root s1 asid_root time.
+
+    Definition fill_el2_root (val_ttbr0 : bv 64) (time : nat) : tlb_mon () :=
+      fill_stage_root el2 (0%bv, val_ttbr0, false) time.
+
+    Definition fill_el20_root (asid_root : StageTLB.root) (time : nat) :
+        tlb_mon () :=
+      fill_stage_root el20 asid_root time.
 
     (** Adds a new event at the end of memory. This is called whenever a promise
         is made. *)
     Definition fill_promise (ev : Ev.t) : tlb_mon () :=
-      asid_roots ← mget (StageTLB.roots ∘ s1);
-      fill_event (length mem) asid_roots.*1 ev.
+      sr1 ← mget (StageTLB.roots ∘ s1);
+      sel2 ← mget (StageTLB.roots ∘ el2);
+      sel20 ← mget (StageTLB.roots ∘ el20);
+      fill_event (length mem) sr1.*1 sel2.*1 sel20.*1 ev.
 
   End TLBFill.
 
@@ -1565,27 +1664,72 @@ Module TLB.
     else if allow_missing then mret []
     else mthrow "TTBR0_EL1 not set".
 
-  (** Returns an initial TLB value for an initial state. Assumes Regime_EL10 for
-      now, will need to be updated when supporting multiple regimes *)
-  Definition init (tid : nat) (imem : memoryMap) (iregs : registerMap) :
+  (** Collect initial non-VHE [Regime_EL2] root from [TTBR0_EL2]. *)
+  Definition init_el2_roots (iregs : registerMap) (allow_missing : bool) :
+      result string (list (StageTLB.root * nat)) :=
+    if reg_lookup TTBR0_EL2 iregs is Some ttbr0 then
+      Ok [((bv_0 16, ttbr0, false), 0%nat)]
+    else if allow_missing then Ok []
+    else Error "TTBR0_EL2 not set".
+
+  (** Collect initial VHE [Regime_EL20] roots from [TTBR0_EL2] and optional
+      [TTBR1_EL2], checking [TCR_EL2.A1 = 0]. *)
+  Definition init_el20_roots (iregs : registerMap) (allow_missing : bool) :
+      result string (list (StageTLB.root * nat)) :=
+    if reg_lookup TTBR0_EL2 iregs is Some ttbr0 then
+      tcr_val ← othrow "TCR_EL2 is not set" $ reg_lookup TCR_EL2 iregs;
+      guard_or "TCR_EL2.A1 = 1 is not supported" (bv_extract 22 1 tcr_val = 0%bv);;
+      let asid := bv_extract 48 16 ttbr0 in
+      if reg_lookup TTBR1_EL2 iregs is Some ttbr1
+      then mret [((asid, ttbr0, false), 0%nat); ((asid, ttbr1, true), 0%nat)]
+      else mret [((asid, ttbr0, false), 0%nat)]
+    else if allow_missing then mret []
+    else mthrow "TTBR0_EL2 not set".
+
+  (** Returns an initial TLB value for an initial state, populating only the
+      enabled sub-TLBs ([s1], [el2], [el20]) and leaving unused ones empty. *)
+  Definition init (tid : nat) (imem : memoryMap) (iregs : registerMap)
+      (s1_enabled el2_enabled e2h allow_missing_s1 : bool) :
       result string t :=
-    asid_roots ← init_asid_roots iregs false;
     ets ← get_ets iregs;
     let present := get_pte_present imem in
-    s1 ← StageTLB.init imem present true asid_roots;
-    mret (make s1 present ets).
+    s1 ←
+      (if s1_enabled then
+         asid_roots ← init_asid_roots iregs allow_missing_s1;
+         StageTLB.init imem present true asid_roots
+       else mret (StageTLB.empty true []));
+    el2 ←
+      (if el2_enabled && negb e2h then
+         el2_roots ← init_el2_roots iregs false;
+         StageTLB.init imem present false el2_roots
+       else mret (StageTLB.empty false []));
+    el20 ←
+      (if el2_enabled && e2h then
+         el20_roots ← init_el20_roots iregs false;
+         StageTLB.init imem present true el20_roots
+       else mret (StageTLB.empty true []));
+    mret (make s1 el2 el20 present ets).
 
 
   (** ** TLB lookup *)
 
-  (** Lookup all entries reachable from the Stage-1 sub-TLB or walk-caches that
-      are either global or tagged with [asid]. Does not return level-0 invalid
-      PTEs as they are not reachable from the TLB. *)
+  Definition sub_tlb (regime : Regime) (tlb : TLB.t) : result string StageTLB.t :=
+    match regime with
+    | Regime_EL10 => mret tlb.(s1)
+    | Regime_EL2 => mret tlb.(el2)
+    | Regime_EL20 => mret tlb.(el20)
+    | _ => mthrow "Unsupported translation regime"
+    end.
+
+  (** Lookup all entries reachable from the target regime's sub-TLB or
+      walk-caches that are either global (if applicable) or tagged with [asid].
+      Does not return level-0 invalid PTEs as they are not reachable from the TLB. *)
   Definition lookup (tid : nat) (imem : memoryMap) (mem : Memory.t)
-      (tlb : TLB.t) (ifetch upper : bool) (vpn : pn)
+      (tlb : TLB.t) (regime : Regime) (ifetch upper : bool) (vpn : pn)
       (tmin_ok tmin_unc tmax : nat) (asid : bv 16) :
       result string (list Result.t) :=
-    StageTLB.lookup tid imem mem tlb.(s1) ifetch upper vpn asid
+    stlb ← sub_tlb regime tlb;
+    StageTLB.lookup tid imem mem stlb ifetch upper vpn asid
       tmin_ok tmin_unc tmax.
 
 End TLB.
@@ -1660,8 +1804,8 @@ Module TState.
 
         (* Per-byte coherence views *)
         coh : gmap address view;
-        (* Per-ASID/page-offset translation coherence views. *)
-        tcoh : gmap (bv 16 * bv 12)%type view;
+        (* Per-regime/ASID/page-offset translation coherence views. *)
+        tcoh : gmap (Regime * bv 16 * bv 12)%type view;
 
         vrd : view; (* The maximum output view of a read  *)
         vwr : view; (* The maximum output view of a write  *)
@@ -1702,10 +1846,23 @@ Module TState.
 
   Definition init (tid : nat) (imem : memoryMap) (iregs : registerMap) :=
     el ← othrow "CurrentEL is not set" $ reg_lookup CurrentEL iregs;
-    guard_or "EL 2 and above unsupported" (bv_unsigned el ≤ 1)%Z;;
-    sctlr ← othrow "SCTLR_EL1 is not set" $ reg_lookup SCTLR_EL1 iregs;
-    tlb ← (if bv_extract 0 1 sctlr =? 1%bv then
-            TLB.init tid imem iregs |$> Some else mret None);
+    guard_or "EL 3 unsupported" (bv_unsigned el ≤ 2)%Z;;
+    let at_el2 := (bv_unsigned el =? 2)%Z in
+    let hcr := default 0%bv (reg_lookup HCR_EL2 iregs) in
+    let e2h := (bv_extract 34 1 hcr =? 1%bv) in
+    let tge := (bv_extract 27 1 hcr =? 1%bv) in
+    let allow_missing_el1 := at_el2 || (e2h && tge) in
+    sctlr1 ←
+      (if reg_lookup SCTLR_EL1 iregs is Some v then mret v
+       else if allow_missing_el1 then mret (0%bv : bv 64)
+       else mthrow "SCTLR_EL1 is not set");
+    let sctlr2 := default 0%bv (reg_lookup SCTLR_EL2 iregs) in
+    let s1_enabled := (bv_extract 0 1 sctlr1 =? 1%bv) in
+    let el2_enabled := (bv_extract 0 1 sctlr2 =? 1%bv) in
+    tlb ← (if s1_enabled || el2_enabled then
+            TLB.init tid imem iregs s1_enabled el2_enabled e2h allow_missing_el1
+            |$> Some
+          else mret None);
     (* TODO check other system register values?*)
     mret
     ({|
@@ -1759,7 +1916,8 @@ Module TState.
           if WSReg.to_val_view_if sreg wsreg is Some vlvw then Some vlvw
           else read_sreg_direct_lev tl
         else read_sreg_direct_lev tl
-      else dmap_lookup sreg regs.
+      else if dmap_lookup sreg regs is Some vv then Some vv
+      else (., 0%nat) <$> default_reg_val sreg.
 
     (** Do an indirect system register read: Return the last CSE synchronised value
         plus all the value written since that last CSE. *)
@@ -1772,7 +1930,8 @@ Module TState.
             Some (vlvw :: rest)
           else Some rest
         else (* CSE *) read_sreg_direct_lev tl |$> (λ x, [x])
-      else dmap_lookup sreg regs |$> (λ x, [x]).
+      else if dmap_lookup sreg regs is Some vv then Some [vv]
+      else (λ v, [(v, 0%nat)]) <$> default_reg_val sreg.
     End SysRegReadLev.
 
   (** Do a direct system register read: Return the last value written *)
@@ -1784,11 +1943,13 @@ Module TState.
   Definition read_sreg_indirect (ts : t) (sreg : reg) :=
     read_sreg_indirect_lev ts.(regs) sreg ts.(levs).
 
-  (** Read uniformly a register of any kind. *)
+  (** Read uniformly a register of any kind, defaulting absent EL2 control
+      registers via [default_reg_val] for backward compatibility. *)
   Definition read_reg (ts : t) (r : reg) : option (reg_type r * view) :=
     if bool_decide (r ∈ relaxed_regs) then
       read_sreg_direct ts r
-    else dmap_lookup r ts.(regs).
+    else if dmap_lookup r ts.(regs) is Some vv then Some vv
+    else (., 0%nat) <$> default_reg_val r.
 
   (** Extract a plain register map from the thread state without views. *)
   Definition reg_map (ts : t) : registerMap :=
@@ -1818,28 +1979,103 @@ Module TState.
       (sreg : reg) (val : reg_type sreg) (v : view) (ts : t) :
     result string t :=
     let wsreg := WSReg.make sreg val v in
+    let s1_enabled :=
+      let sctlr1 := default 0%bv (fst <$> read_reg ts SCTLR_EL1) in
+      bv_extract 0 1 sctlr1 =? 1%bv in
+    let el2_sctlrs :=
+      default [(0%bv, 0%nat)] (read_sreg_indirect ts SCTLR_EL2)
+      |> filter (λ '(s, _), bv_extract 0 1 s =? 1%bv) in
+    let hcrs := default [(0%bv, 0%nat)] (read_sreg_indirect ts HCR_EL2) in
+    let fill_el2_ttbr0 (ttbr0 : bv 64) (v0 : view) (e2h : bool) :
+        stateT TLB.t (result string) () :=
+      if e2h then
+        let asid := bv_extract 48 16 ttbr0 in
+        TLB.fill_el20_root tid imem mem (asid, ttbr0, false) v0;;
+        let ttbr1s := default [] (read_sreg_indirect ts TTBR1_EL2) in
+        for (ttbr1, v1) in ttbr1s do
+          TLB.fill_el20_root tid imem mem (asid, ttbr1, true) (v0 ⊔ v1)
+        end;;
+        mret ()
+      else
+        TLB.fill_el2_root tid imem mem ttbr0 v0 in
     ts ←
       run_tlb
         ( match sreg return reg_type sreg → stateT TLB.t (result string) () with
           | TTBR0_EL1 =>
               λ val,
-              let asid := bv_extract 48 16 val in
-              TLB.fill_asid_root tid imem mem (asid, val, false) v;;
-              let ttbr1s := default [] (read_sreg_indirect ts TTBR1_EL1) in
-              for (ttbr1, v1) in ttbr1s do
-                TLB.fill_asid_root tid imem mem (asid, ttbr1, true) (v ⊔ v1)
-              end;;
-              mret ()
+              if s1_enabled then
+                let asid := bv_extract 48 16 val in
+                TLB.fill_asid_root tid imem mem (asid, val, false) v;;
+                let ttbr1s := default [] (read_sreg_indirect ts TTBR1_EL1) in
+                for (ttbr1, v1) in ttbr1s do
+                  TLB.fill_asid_root tid imem mem (asid, ttbr1, true) (v ⊔ v1)
+                end;;
+                mret ()
+              else mret ()
           | TTBR1_EL1 =>
               λ val,
-              ttbr0s ←
-                othrow "Can't read TTBR0_EL1" $
-                  read_sreg_indirect ts TTBR0_EL1;
-              for (ttbr0, v0) in ttbr0s do
-                let v := v ⊔ v0 in
-                TLB.fill_asid_root tid imem mem (bv_extract 48 16 ttbr0, val, true) v
+              if s1_enabled then
+                ttbr0s ←
+                  othrow "Can't read TTBR0_EL1" $
+                    read_sreg_indirect ts TTBR0_EL1;
+                for (ttbr0, v0) in ttbr0s do
+                  let v := v ⊔ v0 in
+                  TLB.fill_asid_root tid imem mem (bv_extract 48 16 ttbr0, val, true) v
+                end;;
+                mret ()
+              else mret ()
+          | TTBR0_EL2 =>
+              λ val,
+              for (_, vs) in el2_sctlrs do
+                for (hcr, vh) in hcrs do
+                  fill_el2_ttbr0 val (v ⊔ vs ⊔ vh) (bv_extract 34 1 hcr =? 1%bv)
+                end;;
+                mret ()
               end;;
               mret ()
+          | TTBR1_EL2 =>
+              λ val,
+              for (_, vs) in el2_sctlrs do
+                for (hcr, vh) in hcrs do
+                  if bv_extract 34 1 hcr =? 1%bv then
+                    let ttbr0s := default [] (read_sreg_indirect ts TTBR0_EL2) in
+                    for (ttbr0, v0) in ttbr0s do
+                      TLB.fill_el20_root tid imem mem
+                        (bv_extract 48 16 ttbr0, val, true) (v ⊔ vs ⊔ vh ⊔ v0)
+                    end;;
+                    mret ()
+                  else mret ()
+                end;;
+                mret ()
+              end;;
+              mret ()
+          | HCR_EL2 =>
+              λ val,
+              let e2h := bv_extract 34 1 val =? 1%bv in
+              let ttbr0s := default [] (read_sreg_indirect ts TTBR0_EL2) in
+              for (_, vs) in el2_sctlrs do
+                for (ttbr0, v0) in ttbr0s do
+                  fill_el2_ttbr0 ttbr0 (v ⊔ vs ⊔ v0) e2h
+                end;;
+                mret ()
+              end;;
+              mret ()
+          | SCTLR_EL2 =>
+              λ val,
+              if bv_extract 0 1 val =? 1%bv then
+                let ttbr0s := default [] (read_sreg_indirect ts TTBR0_EL2) in
+                for (hcr, vh) in hcrs do
+                  let e2h := bv_extract 34 1 hcr =? 1%bv in
+                  for (ttbr0, v0) in ttbr0s do
+                    fill_el2_ttbr0 ttbr0 (v ⊔ vh ⊔ v0) e2h
+                  end;;
+                  mret ()
+                end;;
+                mret ()
+              else mret ()
+          | TCR_EL2 =>
+              λ val,
+              guard_or' "TCR_EL2.A1 = 1 is not supported" (bv_extract 22 1 val = 0%bv)
           | _ => λ _, mret ()
          end val) ts;
     ts |> set levs ((LEv.Wsreg wsreg)::.) |> mret (M := result string).
@@ -1869,25 +2105,25 @@ Module TState.
   Definition va_page_offsets (va : bv 64) (size : N) : list (bv 12) :=
     map (λ n, bv_extract 0 12 (va `+Z` (Z.of_N n))%bv) (seqN 0 size).
 
-  Definition get_tcoh (asid : bv 16) (page_offset : bv 12) (ts : t) : view :=
-    ts.(tcoh) !!! (asid, page_offset).
+  Definition get_tcoh (regime : Regime) (asid : bv 16) (page_offset : bv 12) (ts : t) : view :=
+    ts.(tcoh) !!! (regime, asid, page_offset).
 
-  Definition update_tcoh (asid : bv 16) (page_offset : bv 12) (v : view) (ts : t) : t :=
+  Definition update_tcoh (regime : Regime) (asid : bv 16) (page_offset : bv 12) (v : view) (ts : t) : t :=
     set tcoh
       (partial_alter (λ ov, Some (max v (default 0 ov)))
-        (asid, page_offset)) ts.
+        (regime, asid, page_offset)) ts.
 
-  Definition update_tcohs (asid : bv 16) (page_offsets : list (bv 12)) (v : view) (ts : t) : t :=
-    foldr (λ page_offset, update_tcoh asid page_offset v) ts page_offsets.
+  Definition update_tcohs (regime : Regime) (asid : bv 16) (page_offsets : list (bv 12)) (v : view) (ts : t) : t :=
+    foldr (λ page_offset, update_tcoh regime asid page_offset v) ts page_offsets.
 
-  Definition tcohs_before_inv_time (asid : bv 16) (page_offsets : list (bv 12))
+  Definition tcohs_before_inv_time (regime : Regime) (asid : bv 16) (page_offsets : list (bv 12))
       (inv_time : option nat) (ts : t) : Prop :=
     match inv_time with
-    | Some inv_t => ∀ page_offset ∈ page_offsets, (get_tcoh asid page_offset ts < inv_t)%nat
+    | Some inv_t => ∀ page_offset ∈ page_offsets, (get_tcoh regime asid page_offset ts < inv_t)%nat
     | None => True
     end.
-  #[global] Instance Decision_tcohs_before_inv_time asid page_offsets inv_time ts :
-    Decision (tcohs_before_inv_time asid page_offsets inv_time ts).
+  #[global] Instance Decision_tcohs_before_inv_time regime asid page_offsets inv_time ts :
+    Decision (tcohs_before_inv_time regime asid page_offsets inv_time ts).
   Proof. unfold_decide. Defined.
 
   (** Updates the forwarding bank for an address. *)
@@ -1972,28 +2208,52 @@ Module TState.
     let ts := ts |> update vcse v |> set levs (LEv.Cse v ::.) in
     ts ← run_tlb (
         mret ();; (* Just to delay the computation if not running *)
-        ttbr0 ← othrow "Can't read TTBR0_EL1" $ read_sreg_direct ts TTBR0_EL1;
-        let ttbr1 := read_sreg_direct ts TTBR1_EL1 |$> fst in
-        TLB.fill_cse tid imem mem v ttbr0.1 ttbr1) ts;
+        let sctlr1 := default 0%bv (fst <$> read_reg ts SCTLR_EL1) in
+        let s1_opt :=
+          if bv_extract 0 1 sctlr1 =? 1%bv then
+            ttbr0 ← read_sreg_direct ts TTBR0_EL1;
+            Some (ttbr0.1, read_sreg_direct ts TTBR1_EL1 |$> fst)
+          else None in
+        let sctlr2 := default 0%bv (fst <$> read_sreg_direct ts SCTLR_EL2) in
+        let hcr := default 0%bv (fst <$> read_sreg_direct ts HCR_EL2) in
+        let el2_enabled := bv_extract 0 1 sctlr2 =? 1%bv in
+        let e2h := bv_extract 34 1 hcr =? 1%bv in
+        let el2_opt :=
+          if el2_enabled && negb e2h then
+            fst <$> read_sreg_direct ts TTBR0_EL2
+          else None in
+        let el20_opt :=
+          if el2_enabled && e2h then
+            ttbr0 ← read_sreg_direct ts TTBR0_EL2;
+            Some (ttbr0.1, read_sreg_direct ts TTBR1_EL2 |$> fst)
+          else None in
+        TLB.fill_cse tid imem mem v s1_opt el2_opt el20_opt) ts;
     mret ts.
 
-  (** Lookup the TLB for [vpn]. Only global entries and non-global entries
-      tagged with [asid] are considered. [ttbr0] is the TTBR0_EL1 value already
-      read by the instruction, its view is assumed to be included in [tmin_ok]
-      and [tmin_unc] *)
+  (** Lookup the TLB for [vpn] in [regime]. For ASID-tagged regimes, only global
+      entries and non-global entries tagged with [asid] are considered. [ttbr0]
+      is the TTBR0 value already read by the instruction, its view is assumed
+      to be included in [tmin_ok] and [tmin_unc]. *)
   Definition tlb_lookup (tid : nat) (imem : memoryMap) (mem : Memory.t) (ts : t)
-      (ifetch upper : bool) (vpn : pn) (asid : bv 16) (ttbr0 : bv 64)
-      (tmin_ok tmin_unc tmax : nat) :
+      (regime : Regime) (ifetch upper : bool) (vpn : pn) (asid : bv 16)
+      (ttbr0 : bv 64) (tmin_ok tmin_unc tmax : nat) :
     result string (list TLB.Result.t) :=
-    tlb ← othrow "TLB lookup, but translation disabled by SCTLR_EL1" $ ts.(tlb);
-    from_tlb ← TLB.lookup tid imem mem tlb ifetch upper vpn tmin_ok tmin_unc tmax asid;
+    tlb ← othrow "TLB lookup, but translation disabled" $ ts.(tlb);
+    from_tlb ← TLB.lookup tid imem mem tlb regime ifetch upper vpn tmin_ok tmin_unc tmax asid;
     (* Still missing invalid lookups from root, those do not go through the TLB *)
     from_lvl0_inv ←
     ( if decide (tmin_unc ≤ tmax) then
         ttbrs ←
           (if upper then
-            othrow "Can't read TTBR1_EL1, but using negative addresses" $
-              read_sreg_indirect ts TTBR1_EL1 : result string (list (bv 64 * view))
+            match regime with
+            | Regime_EL10 =>
+                othrow "Can't read TTBR1_EL1, but using negative addresses" $
+                  read_sreg_indirect ts TTBR1_EL1 : result string (list (bv 64 * view))
+            | Regime_EL20 =>
+                othrow "Can't read TTBR1_EL2, but using negative addresses" $
+                  read_sreg_indirect ts TTBR1_EL2 : result string (list (bv 64 * view))
+            | _ => mthrow "Upper VA range not supported in this regime"
+            end
           else mret [(ttbr0, 0)]);
         let lvl0_index := vpn_level_index 0%fin vpn in
         for (ttbr, vttbr) in ttbrs do
@@ -2459,9 +2719,10 @@ Definition materialize_tlbi_for_recipient
   mret (time, new_tlbi_event).
 
 Definition run_tlbi (viio : view) (tlbi : TLBIInfo) : prom_mon (option view) :=
+  let regime := tlbi.(TLBIInfo_rec).(TLBIRecord_regime) in
   guard_or
-    "TLBIs in other regimes than EL10 are unsupported"
-    (tlbi.(TLBIInfo_rec).(TLBIRecord_regime) = Regime_EL10);;
+    "TLBIs in regimes other than EL10, EL2, or EL20 are unsupported"
+    (regime = Regime_EL10 ∨ regime = Regime_EL2 ∨ regime = Regime_EL20);;
   let asid := tlbi.(TLBIInfo_rec).(TLBIRecord_asid) in
   let va := tlbi.(TLBIInfo_rec).(TLBIRecord_address) in
   let last := tlbi.(TLBIInfo_rec).(TLBIRecord_level) =? TLBILevel_Last in
@@ -2473,11 +2734,11 @@ Definition run_tlbi (viio : view) (tlbi : TLBIInfo) : prom_mon (option view) :=
               ⊔ viio ⊔ ts.(TState.vspec) in
   '(tlbiev : TLBI.t) ←
     match tlbi.(TLBIInfo_rec).(TLBIRecord_op) with
-    | TLBIOp_ALL => mret $ TLBI.All tid
-    | TLBIOp_VMALL => mret $ TLBI.All tid
-    | TLBIOp_ASID => mret $ TLBI.Asid tid asid
-    | TLBIOp_VAA => mret $ TLBI.Vaa tid upper vpn last
-    | TLBIOp_VA => mret $ TLBI.Va tid asid upper vpn last
+    | TLBIOp_ALL => mret $ TLBI.All regime tid
+    | TLBIOp_VMALL => mret $ TLBI.All regime tid
+    | TLBIOp_ASID => mret $ TLBI.Asid regime tid asid
+    | TLBIOp_VAA => mret $ TLBI.Vaa regime tid upper vpn last
+    | TLBIOp_VA => mret $ TLBI.Va regime tid asid upper vpn last
     | _ => mthrow "Unsupported kind of TLBI"
     end;
   let recipients :=
@@ -2527,49 +2788,66 @@ Definition run_trans_start (trans_start : TranslationStartInfo) : prom_mon () :=
   let va : bv 64 := trans_start.(TranslationStartInfo_va) in
   let size := Z.to_N trans_start.(TranslationStartInfo_size) in
   let regime := trans_start.(TranslationStartInfo_regime) in
-  guard_or "Invalid regime, only EL1&0 supported" (regime = Regime_EL10);;
+  guard_or "Invalid regime, only EL1&0, EL2, and EL2&0 supported"
+    (regime = Regime_EL10 ∨ regime = Regime_EL2 ∨ regime = Regime_EL20);;
   (* If the translation must happen after a pending promise of this thread, it
      means this execution cannot fulfill that promise, hence can be discarded *)
   guard_discard (vpre_t ≤ vmax_t);;
 
+  let lookup_single (upper : bool) (ttbr0_reg : register_bitvector_64)
+      (check_asid : bool) (tag : bv 16) : prom_mon (IIS.TransRes.t * option nat) :=
+    reg_ttbr ← mlift $ root_ttbr regime upper;
+    let vpn := va_to_vpn va in
+    '(ttbr0, _) ← Exec.liftSt (PPState.state ×× PPState.iis) $
+      (read_sreg_indirect ttbr0_reg None : Exec.t _ _ (bv 64 * view));
+    (if check_asid then
+       guard_or' ("Translation ASID does not match the " ++ pretty (ttbr0_reg : reg) ++ " value read")%string
+         (tag = bv_extract 48 16 ttbr0)
+     else mret ());;
+    tlb_results ← mlift $ TState.tlb_lookup tid imem mem ts regime ifetch upper vpn
+      tag ttbr0 vpre_t vpre_inv vmax_t;
+    (* The only valid reason for tlb_result to be empty, is if the only
+       possibility was to fault but a fault is impossible with the current
+       promising context, otherwise this means the page tables are not set up
+       properly *)
+    guard_or ("Can't translate address " ++ pretty va)%string
+      (tlb_results = [] → vmax_t < vpre_inv);;
+    tlb_result ← mchoosel tlb_results;
+    val_ttbr ← othrow
+      "Unexpected TTBR value type"
+        (val_to_regval reg_ttbr tlb_result.(TLB.Result.ttbr));
+    let root := Some $ existT reg_ttbr val_ttbr in
+    mret (
+      IIS.TransRes.make
+        tlb_result.(TLB.Result.tstart)
+        tlb_result.(TLB.Result.tend)
+        root
+        tlb_result.(TLB.Result.path),
+      tlb_result.(TLB.Result.inv_time)) in
+  let empty_res := (IIS.TransRes.make vpre_t vmax_t None [], None) in
+
   trans_res ←
-    if is_upper_va va is Some upper then
-      reg_ttbr ← mlift $ root_ttbr regime upper;
-      let vpn := va_to_vpn va in
-      (* The ASID read has already chosen a TTBR0_EL1 value for the instruction,
-         and its view is included in [IIS.strict] *)
-      '(ttbr0, _) ← Exec.liftSt (PPState.state ×× PPState.iis) $
-        (read_sreg_indirect TTBR0_EL1 None
-          : Exec.t _ _ (bv 64 * view));
-      guard_or "Translation ASID does not match the TTBR0_EL1 value read"
-        (asid = bv_extract 48 16 ttbr0);;
-      tlb_results ← mlift $ TState.tlb_lookup tid imem mem ts ifetch upper vpn
-        asid ttbr0 vpre_t vpre_inv vmax_t;
-      (* The only valid reason for tlb_result to be empty, is if the only
-         possibility was to fault but a fault is impossible with the current
-         promising context, otherwise this means the page tables are not set up
-         properly *)
-      guard_or ("Can't translate address " ++ pretty va)%string
-        (tlb_results = [] → vmax_t < vpre_inv);;
-      tlb_result ← mchoosel tlb_results;
-      val_ttbr ← othrow
-        "Unexpected TTBR value type"
-          (val_to_regval reg_ttbr tlb_result.(TLB.Result.ttbr));
-      let root := Some $ existT reg_ttbr val_ttbr in
-      mret (
-        IIS.TransRes.make
-          tlb_result.(TLB.Result.tstart)
-          tlb_result.(TLB.Result.tend)
-          root
-          tlb_result.(TLB.Result.path),
-        tlb_result.(TLB.Result.inv_time))
-    else
-      mret $ (IIS.TransRes.make vpre_t vmax_t None [], None);
+    match regime with
+    | Regime_EL10 =>
+        if is_upper_va va is Some upper then
+          lookup_single upper TTBR0_EL1 true asid
+        else mret empty_res
+    | Regime_EL20 =>
+        if is_upper_va va is Some upper then
+          lookup_single upper TTBR0_EL2 true asid
+        else mret empty_res
+    | Regime_EL2 =>
+        if is_upper_va va is Some false then
+          guard_or "Non-zero ASID in Regime_EL2" (asid = 0%bv);;
+          lookup_single false TTBR0_EL2 false 0%bv
+        else mret empty_res
+    | _ => mthrow "Unsupported translation regime"
+    end;
   let '(tres, inv_time) := trans_res in
   let page_offsets := TState.va_page_offsets va size in
-  guard_discard (TState.tcohs_before_inv_time asid page_offsets inv_time ts);;
+  guard_discard (TState.tcohs_before_inv_time regime asid page_offsets inv_time ts);;
   mset PPState.state $
-    TState.update_tcohs asid page_offsets tres.(IIS.TransRes.trans_start);;
+    TState.update_tcohs regime asid page_offsets tres.(IIS.TransRes.trans_start);;
   mset PPState.iis $ IIS.set_trs tres;;
   mset PPState.iis $ IIS.set_inv_time inv_time.
 
@@ -2940,7 +3218,11 @@ Section BBM.
   (** Check the multi-TLB container for BBM violations, returning true if there
       is one. *)
   Definition check_tlb (tlb : TLB.t) : result string bool :=
-    check_s1_stage_tlb tlb.(TLB.s1).
+    b1 ← check_s1_stage_tlb tlb.(TLB.s1);
+    if (b1 : bool) then mret true else
+    b2 ← check_s1_stage_tlb tlb.(TLB.el2);
+    if (b2 : bool) then mret true else
+    check_s1_stage_tlb tlb.(TLB.el20).
 
 End BBM.
 

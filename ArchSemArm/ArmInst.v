@@ -44,7 +44,7 @@ From SailTinyArm Require Export System_types.
 From SailTinyArm Require Import System.
 
 From ASCommon Require Import Options.
-From ASCommon Require Import Common Effects.
+From ASCommon Require Import Common Effects Exec FMon.
 
 From ArchSem Require Import
   Interface TermModels CandidateExecutions GenPromising SeqModel ArchInst.
@@ -126,3 +126,45 @@ Export IMonFromSail.
     conversion code from [ArchSem.FromSail] *)
 Definition sail_tiny_arm_sem (nondet : bool) : iMon () :=
   iMon_from_Sail nondet (System.fetch_and_execute ()).
+
+(** Default absent EL2 control registers ([HCR_EL2], [SCTLR_EL2]) to 0 on read
+    so EL0/EL1 and user tests that omit them run with EL2/VHE disabled. *)
+Definition default_reg_val (r : reg) : option (reg_type r) :=
+  if decide ((HCR_EL2 : reg) = r) is left eq then
+    Some (ctrans eq (0%bv : reg_type HCR_EL2))
+  else if decide ((SCTLR_EL2 : reg) = r) is left eq then
+    Some (ctrans eq (0%bv : reg_type SCTLR_EL2))
+  else None.
+
+(** Arm-specific sequential model wrapper that supplies [default_reg_val] for
+    absent EL2 control registers without altering the final register map. *)
+Module ArmSeqModel.
+  Import Arm.SeqModel.
+
+  Equations sequential_model_outcome (regs_whitelist : option (gset reg))
+      (call : outcome) : Exec.t seq_state string (eff_ret call) :=
+    | regs_whitelist, RegRead r racc =>
+        opt ← mget (read_reg_seq_state r);
+        othrow ("Register " ++ pretty r ++ " not found")%string
+          (if opt is Some v then Some v else default_reg_val r)
+    | regs_whitelist, call =>
+        Arm.SeqModel.sequential_model_outcome regs_whitelist call.
+
+  Definition sequential_opmodel (regs_whitelist : option (gset reg))
+      (isem : iMon ()) : opModel 1 :=
+    let init _ initSt := mret {| sst := initSt; written := ∅ |} in
+    let step term _ _ :=
+      st ← mget sst;
+      if decide (archState.is_terminated term st) is left p
+      then mret (Some (existT st p))
+      else
+        FMon.cinterp (sequential_model_outcome regs_whitelist) isem;;
+        mret None
+    in
+    opModel.Make 1%nat seq_state init step.
+
+  Definition sequential_modelc (regs_whitelist : option (gset reg))
+      (fuel : nat) (isem : iMon ()) : archModel.c ∅ :=
+    opModel.to_archModel1 (sequential_opmodel regs_whitelist isem) fuel.
+End ArmSeqModel.
+Export ArmSeqModel.

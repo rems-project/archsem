@@ -448,7 +448,8 @@ Section RunOutcome.
       guard_or "Non trivial reg access types unsupported" (racc = None);;
       ts ← mget PPState.state;
       '(val, view) ← othrow "Register isn't mapped can't read" $
-          dmap_lookup reg ts.(TState.regs);
+        if dmap_lookup reg ts.(TState.regs) is Some vv then Some vv
+        else (., 0%nat) <$> default_reg_val reg;
     mset PPState.iis $ IIS.add view;;
     mret (val, None)
   | MemRead (MemReq.make macc addr addr_space size 0) =>

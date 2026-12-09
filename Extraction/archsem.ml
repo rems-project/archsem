@@ -57,6 +57,18 @@ module Arm = struct
 
   let tiny_isa = ArmInst.sail_tiny_arm_sem true
 
+  module Seq = OpModel.Of_coq (struct
+      type config = unit
+
+      let default_config = ()
+
+      let opmodel () isem ~nth =
+        if nth <> 1 then
+          Printf.ksprintf failwith
+            "The sequential model only supports one thread, got %d" nth;
+        ArmInst.ArmSeqModel.sequential_opmodel None isem
+    end)
+
   module UMProm = OpModel.Of_coq (struct
       type config = unit
 
