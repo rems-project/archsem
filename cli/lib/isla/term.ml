@@ -46,9 +46,13 @@ include Term_ast
 
 let eval ~state term =
   let positional_functions =
-    Bv_fns.functions @ Page_table_fns.positional_functions ~state
+    Bv_fns.functions
+    @ Page_table_fns.positional_functions ~state
+    @ Arm_bitfields.positional_functions
   in
-  let keyword_functions = Page_table_fns.keyword_functions in
+  let keyword_functions =
+    Page_table_fns.keyword_functions @ Arm_bitfields.keyword_functions
+  in
   let rec eval_term = function
     | Const z -> z
     | Sym sym -> Z.of_int (Eval_state.lookup_addr state sym)

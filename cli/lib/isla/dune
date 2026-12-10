@@ -5,6 +5,12 @@
  (public_name archsem.isla)
  (libraries archsem litmus otoml zarith unix linksem menhirLib))
 
+; Bitfield descriptions generated from bitfields/Arm.toml, see
+; bitfields/README.md
+
+(rule
+ (copy ../../../bitfields/arm_bitfields.ml arm_bitfields.ml))
+
 (ocamllex lexer)
 
 (menhir

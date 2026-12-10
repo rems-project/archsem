@@ -1,0 +1,428 @@
+# Bitfield descriptions for Arm, see README.md for the syntax.
+
+# SCTLR: System Control Register, for SCTLR_EL1 and SCTLR_EL2 with VHE
+#
+# Field names and positions follow the Arm Architecture Reference Manual
+# (DDI 0601, AArch64 system registers).
+#
+# The only non-hardcoded fields are the ones sail-tiny-arm supports:
+# - M (MMU enable), 0 by default;
+# - UMA (EL0 access to PSTATE.{D,A,I,F}), dynamic, and 1 by default as in the
+#   default configuration of the CLI (config/Arm.toml).
+#
+# The hardcoded values model an Armv8.0 core without the optional features
+# controlled by this register and without AArch32 at EL0:
+# - fields of absent features take their RES1 value, which means ITD, SED,
+#   EOS, TSCXT, EIS, SPAN, nTLSMD and LSMAOE are 1;
+# - all other fields are 0: no alignment or SP alignment checks (A, SA, SA0),
+#   little-endian (E0E, EE), non-cacheable (C, I), and EL0 accesses to WFI,
+#   WFE, DC ZVA, CTR_EL0 and cache maintenance trapped.
+# The default value is therefore 0x30d00b80.
+#
+# Use for SCTLR_EL2: this bitfield also describes SCTLR_EL2, assuming VHE
+# (HCR_EL2.E2H = 1). With E2H = 0, many fields of SCTLR_EL2 are reserved with
+# other RES0/RES1 values, and this bitfield does not describe it.
+#
+# With E2H = 1, SCTLR_EL2 has the same layout as SCTLR_EL1, except:
+# - SCTLR_EL2 has no UMA field: bit 9 is RES0. EL0 accesses to DAIF from the
+#   host (HCR_EL2.{E2H, TGE} = {1, 1}) always trap, whatever the value of bit
+#   9. To keep a single bitfield, UMA can still be 1 in SCTLR_EL2, even though
+#   it has no effect there. Since the default value has UMA = 1, use
+#   mkSCTLR(UMA = 0) for an architecturally correct SCTLR_EL2 value.
+# - Bit 36 is named BT in SCTLR_EL2 (BT1 only when {E2H, TGE} = {1, 1}),
+#   instead of BT1. This does not matter here since the field is hardcoded.
+[SCTLR]
+size = 64
+
+# MMU enable for EL1&0 stage 1 translation
+[[SCTLR.fields]]
+name = "M"
+start = 0
+length = 1
+default = 0
+
+# Alignment check enable
+[[SCTLR.fields]]
+name = "A"
+start = 1
+length = 1
+hardcoded = 0
+
+# Data cacheability control
+[[SCTLR.fields]]
+name = "C"
+start = 2
+length = 1
+hardcoded = 0
+
+# SP alignment check enable for EL1, disabled: not supported by sail-tiny-arm
+[[SCTLR.fields]]
+name = "SA"
+start = 3
+length = 1
+hardcoded = 0
+
+# SP alignment check enable for EL0
+[[SCTLR.fields]]
+name = "SA0"
+start = 4
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_AA32EL0
+[[SCTLR.fields]]
+name = "CP15BEN"
+start = 5
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_LSE2
+[[SCTLR.fields]]
+name = "nAA"
+start = 6
+length = 1
+hardcoded = 0
+
+# RES1 without FEAT_AA32EL0
+[[SCTLR.fields]]
+name = "ITD"
+start = 7
+length = 1
+hardcoded = 1
+
+# RES1 without FEAT_AA32EL0
+[[SCTLR.fields]]
+name = "SED"
+start = 8
+length = 1
+hardcoded = 1
+
+# User Mask Access: EL0 can access PSTATE.{D,A,I,F}. Set by default, as in the
+# default configuration of the CLI (config/Arm.toml). In SCTLR_EL2, bit 9 is
+# RES0 and setting it has no effect, see the comment above [SCTLR]
+[[SCTLR.fields]]
+name = "UMA"
+start = 9
+length = 1
+default = 1
+dynamic = true
+
+# RES0 without FEAT_SPECRES
+[[SCTLR.fields]]
+name = "EnRCTX"
+start = 10
+length = 1
+hardcoded = 0
+
+# RES1 without FEAT_ExS: exception return is context synchronizing
+[[SCTLR.fields]]
+name = "EOS"
+start = 11
+length = 1
+hardcoded = 1
+
+# Instruction cacheability control
+[[SCTLR.fields]]
+name = "I"
+start = 12
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_PAuth
+[[SCTLR.fields]]
+name = "EnDB"
+start = 13
+length = 1
+hardcoded = 0
+
+# Trap DC ZVA at EL0
+[[SCTLR.fields]]
+name = "DZE"
+start = 14
+length = 1
+hardcoded = 0
+
+# Trap CTR_EL0 accesses at EL0
+[[SCTLR.fields]]
+name = "UCT"
+start = 15
+length = 1
+hardcoded = 0
+
+# Trap WFI at EL0
+[[SCTLR.fields]]
+name = "nTWI"
+start = 16
+length = 1
+hardcoded = 0
+
+# RES0
+[[SCTLR.fields]]
+start = 17
+length = 1
+hardcoded = 0
+
+# Trap WFE at EL0
+[[SCTLR.fields]]
+name = "nTWE"
+start = 18
+length = 1
+hardcoded = 0
+
+# Write permission does not imply XN
+[[SCTLR.fields]]
+name = "WXN"
+start = 19
+length = 1
+hardcoded = 0
+
+# RES1 without FEAT_CSV2_2/FEAT_CSV2_1p2
+[[SCTLR.fields]]
+name = "TSCXT"
+start = 20
+length = 1
+hardcoded = 1
+
+# RES0 without FEAT_IESB
+[[SCTLR.fields]]
+name = "IESB"
+start = 21
+length = 1
+hardcoded = 0
+
+# RES1 without FEAT_ExS: exception entry is context synchronizing
+[[SCTLR.fields]]
+name = "EIS"
+start = 22
+length = 1
+hardcoded = 1
+
+# RES1 without FEAT_PAN
+[[SCTLR.fields]]
+name = "SPAN"
+start = 23
+length = 1
+hardcoded = 1
+
+# EL0 data accesses are little-endian
+[[SCTLR.fields]]
+name = "E0E"
+start = 24
+length = 1
+hardcoded = 0
+
+# EL1 data accesses and translation table walks are little-endian
+[[SCTLR.fields]]
+name = "EE"
+start = 25
+length = 1
+hardcoded = 0
+
+# Trap cache maintenance instructions at EL0
+[[SCTLR.fields]]
+name = "UCI"
+start = 26
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_PAuth
+[[SCTLR.fields]]
+name = "EnDA"
+start = 27
+length = 1
+hardcoded = 0
+
+# RES1 without FEAT_LSMAOC
+[[SCTLR.fields]]
+name = "nTLSMD"
+start = 28
+length = 1
+hardcoded = 1
+
+# RES1 without FEAT_LSMAOC
+[[SCTLR.fields]]
+name = "LSMAOE"
+start = 29
+length = 1
+hardcoded = 1
+
+# RES0 without FEAT_PAuth
+[[SCTLR.fields]]
+name = "EnIB"
+start = 30
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_PAuth
+[[SCTLR.fields]]
+name = "EnIA"
+start = 31
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_CMOW
+[[SCTLR.fields]]
+name = "CMOW"
+start = 32
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_MOPS
+[[SCTLR.fields]]
+name = "MSCEn"
+start = 33
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_FPMR
+[[SCTLR.fields]]
+name = "EnFPM"
+start = 34
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_BTI
+[[SCTLR.fields]]
+name = "BT0"
+start = 35
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_BTI
+[[SCTLR.fields]]
+name = "BT1"
+start = 36
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_MTE_ASYNC
+[[SCTLR.fields]]
+name = "ITFSB"
+start = 37
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_MTE2
+[[SCTLR.fields]]
+name = "TCF0"
+start = 38
+length = 2
+hardcoded = 0
+
+# RES0 without FEAT_MTE2
+[[SCTLR.fields]]
+name = "TCF"
+start = 40
+length = 2
+hardcoded = 0
+
+# RES0 without FEAT_MTE2
+[[SCTLR.fields]]
+name = "ATA0"
+start = 42
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_MTE2
+[[SCTLR.fields]]
+name = "ATA"
+start = 43
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_SSBS
+[[SCTLR.fields]]
+name = "DSSBS"
+start = 44
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_TWED
+[[SCTLR.fields]]
+name = "TWEDEn"
+start = 45
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_TWED
+[[SCTLR.fields]]
+name = "TWEDEL"
+start = 46
+length = 4
+hardcoded = 0
+
+# RES0
+[[SCTLR.fields]]
+start = 50
+length = 4
+hardcoded = 0
+
+# RES0 without FEAT_LS64_V
+[[SCTLR.fields]]
+name = "EnASR"
+start = 54
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_LS64_ACCDATA
+[[SCTLR.fields]]
+name = "EnAS0"
+start = 55
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_LS64
+[[SCTLR.fields]]
+name = "EnALS"
+start = 56
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_PAN3
+[[SCTLR.fields]]
+name = "EPAN"
+start = 57
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_MTE_STORE_ONLY
+[[SCTLR.fields]]
+name = "TCSO0"
+start = 58
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_MTE_STORE_ONLY
+[[SCTLR.fields]]
+name = "TCSO"
+start = 59
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_SME
+[[SCTLR.fields]]
+name = "EnTP2"
+start = 60
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_NMI
+[[SCTLR.fields]]
+name = "NMI"
+start = 61
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_NMI
+[[SCTLR.fields]]
+name = "SPINTMASK"
+start = 62
+length = 1
+hardcoded = 0
+
+# RES0 without FEAT_TIDCP1
+[[SCTLR.fields]]
+name = "TIDCP"
+start = 63
+length = 1
+hardcoded = 0

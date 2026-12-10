@@ -1,8 +1,15 @@
+; Bitfield descriptions generated from bitfields/Arm.toml, see
+; bitfields/README.md
+
+(rule
+ (copy ../bitfields/ArmBitfields.v ArmBitfields.v))
+
 (rocq.theory
  (name ArchSemArm)
  (generate_project_file)
  (package rocq-archsem-arm)
  (modules
+  ArmBitfields
   ArmInst
   UMPromising
   VMPromising

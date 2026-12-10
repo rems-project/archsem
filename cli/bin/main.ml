@@ -93,7 +93,7 @@ let guess_format (fmt : format option) (filename : string) : format =
 let parse_testfile (fmt : format option) (filename : string) : Testrepr.t =
   try
     let fmt = guess_format fmt filename in
-    let toml = Toml.Parser.from_file filename in
+    let toml = Toml.from_file filename in
     let testrepr =
       match fmt with
       | Archsem -> Parser.parse_to_testrepr toml

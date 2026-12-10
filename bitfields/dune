@@ -1,0 +1,26 @@
+; Generator of bitfield definitions for Rocq and OCaml, see README.md.
+; The generated files are copied by ArchSemArm/dune and cli/lib/isla/dune
+
+; The TOML parsing and error reporting of the CLI. The generator cannot depend on
+; the litmus library, because it depends on the extracted code, which depends on
+; the generated ArmBitfields.v. These modules do not, so share their sources.
+
+(copy_files#
+ (files ../cli/lib/litmus/{toml,error,terminal}.ml))
+
+(executable
+ (name bitfieldgen)
+ (modules bitfieldgen toml error terminal)
+ (libraries otoml zarith cmdliner))
+
+(rule
+ (targets ArmBitfields.v arm_bitfields.ml)
+ (deps Arm.toml)
+ (action
+  (run
+   %{exe:bitfieldgen.exe}
+   Arm.toml
+   --rocq
+   ArmBitfields.v
+   --ocaml
+   arm_bitfields.ml)))

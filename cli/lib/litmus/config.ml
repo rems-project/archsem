@@ -64,7 +64,7 @@ let default_path_for_arch arch =
 
 let of_arch arch =
   match default_path_for_arch arch with
-  | Some path -> Toml.Parser.from_file path
+  | Some path -> Toml.from_file path
   | None ->
       failwith ("config: no default config for arch " ^ Arch_id.to_string arch)
 
@@ -78,7 +78,7 @@ let set config =
   if is_set () then failwith "Setting config a second time";
   global := Some config
 
-let load file = set (Toml.Parser.from_file file)
+let load file = set (Toml.from_file file)
 
 let get () =
   match !global with

@@ -36,6 +36,7 @@ DIRS+=ArchSemRiscV
 DIRS+=ArchSemX86
 DIRS+=Extraction
 DIRS+=cli
+DIRS+=bitfields
 DIRS+=etc
 DIRS+=config
 

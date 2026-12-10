@@ -70,7 +70,7 @@ let to_toml arch = arch |> to_string |> Toml.string
 
 let guess_from_test filename =
   try
-    let toml = Toml.Parser.from_file filename in
+    let toml = Toml.from_file filename in
     Toml.find toml of_toml ["arch"]
   with exn ->
     Error.fatal "Failed to guess architecture in %s with error :\n        %s"

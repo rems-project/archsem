@@ -58,7 +58,11 @@ module Numbers = struct
   let int_of_float = Z.of_float
 end
 
-include Otoml.Base.Make (Numbers) (Otoml.Base.StringDate)
+(** Named, so that [Impl.Parser] is not mistaken for the [Parser] module of
+    the litmus library by dependency analysis *)
+module Impl = Otoml.Base.Make (Numbers) (Otoml.Base.StringDate)
+
+include Impl
 
 let toml_type_name : t -> string = function
   | TomlInteger _ -> "integer"
@@ -199,3 +203,24 @@ let find_opt toml accessor path =
 
 let find_or ~default toml accessor path =
   find_opt toml accessor path |> Option.value ~default
+
+let get_bool toml =
+  match toml with
+  | TomlBoolean b -> b
+  | _ -> error "Expected boolean, found %s" (toml_type_name toml)
+
+(** Check that all the keys of the table [toml] are in [allowed] *)
+let check_keys allowed toml =
+  List.iter
+    (fun (key, _) ->
+       if not (List.mem key allowed) then
+         error ~path:[key] "Unknown field, expected one of: %s"
+           (String.concat ", " allowed)
+     )
+    (get_table toml)
+
+(** Parse a TOML file. Unlike [Parser.from_file], keys or tables defined twice
+    are reported as [Parse_error] *)
+let from_file file =
+  try Impl.Parser.from_file file
+  with Duplicate_key msg -> raise (Parse_error (None, msg))

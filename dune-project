@@ -48,6 +48,9 @@
  (depends
    rocq-archsem
    (rocq-sail-tiny-arm :dev) ; See rocq-archsem-arm.opam.locked for the commit number
+  ; To build the bitfield generator, see bitfields/README.md
+  (otoml (>= 1.0))
+  (cmdliner (>= 2.0))
  )
 )
 
