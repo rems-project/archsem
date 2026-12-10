@@ -49,6 +49,7 @@ From stdpp.bitvector Require Import bitvector tactics.
 Require Import Options.
 Require Import CBase.
 Require Import CBool.
+Require Import CDestruct.
 Require Import CList.
 
 
@@ -142,6 +143,32 @@ Lemma bv_extract_zero_extend {n m} (x : bv n) :
   (n ≤ m)%N → bv_extract 0 n (bv_zero_extend m x) = x.
 Proof. intro. bv_solve. Qed.
 #[export] Hint Rewrite @bv_extract_zero_extend using lia : bv_simplify.
+
+Lemma bv_extract_full {n} (b : bv n) : bv_extract 0 n b = b.
+Proof. bv_solve. Qed.
+#[export] Hint Rewrite @bv_extract_full : bv_simplify.
+
+(** Rewrite rules to reason bit by bit on bitvectors, after [bv_unfold] *)
+#[local] Hint Rewrite bv_wrap_spec Z.lor_spec Z.shiftr_spec Z.shiftl_spec
+  Z.testbit_neg_r using lia : bv_bits.
+
+(** Complement to stdpp's [bv_extract_concat_later] and
+    [bv_extract_concat_here], for extractions that are entirely in the low part
+    of a concatenation *)
+Lemma bv_extract_concat_low m n1 n2 s l (b1 : bv n1) (b2 : bv n2):
+  (s + l ≤ n2)%N →
+  (m = n1 + n2)%N →
+  bv_extract s l (bv_concat m b1 b2) = bv_extract s l b2.
+Proof.
+  intros. apply bv_eq. bv_unfold.
+  apply Z.bits_inj_iff' => i ?.
+  autorewrite with bv_bits.
+  apply eq_bool_prop_intro.
+  cdestruct |- *** #CDestrSplitGoal #CDestrBoolUnfold.
+  autorewrite with bv_bits in *.
+  done.
+Qed.
+#[export] Hint Rewrite @bv_extract_concat_low using lia : bv_simplify.
 
 
 Lemma bool_decide_bool_to_bv_1' b : ((bool_to_bv 1 b) =? 1%bv) = b.

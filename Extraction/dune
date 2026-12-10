@@ -210,8 +210,6 @@
   UMPromising.mli
   VMPromising.ml
   VMPromising.mli
-  HVec.ml
-  HVec.mli
   fin_sets.ml
   fin_sets.mli
   list_basics.ml
