@@ -1837,11 +1837,29 @@ Module TState.
                     then Ev.overlap addr size ev else False)
     |> foldr min (vmax_t + 1)%nat.
 
-  (** Compute all the timestamps a CSE could happen at, this is inefficient but
-      hard to optimize *)
-  Definition cse_candidates
+  (** Compute the timestamps a CSE of thread [tid] could happen at, between
+      [vpre] and the first pending promise.
+
+      Picking a CSE time later than [vpre] only matters to let a system
+      register write made since the last CSE combine with later memory events
+      into TLB entries that would be impossible otherwise. Without such a write,
+      [vpre] is the only candidate. As [levs] only contains CSEs and system
+      register writes, there is such a write iff the latest local event is one.
+
+      Otherwise, a CSE at the timestamp of an event that cannot change this
+      thread's TLB, i.e. a TLBI to another recipient, is equivalent to a CSE at
+      the previous candidate, so only [vpre] and the timestamps of writes and of
+      TLBIs to [tid] are kept *)
+  Definition cse_candidates (mem : Memory.t) (tid : nat)
       (vpre vmax_t : view) (ts : t) : list view :=
-    seq vpre (min_promise vmax_t ts - vpre).
+    if ts.(levs) is LEv.Wsreg _ :: _ then
+      let relevant v :=
+        if mem !! v is Some (Ev.Tlbi _ recipient _)
+        then bool_decide (recipient = tid)
+        else true in
+      filter (λ v, v = vpre ∨ relevant v = true)
+        (seq vpre (min_promise vmax_t ts - vpre))
+    else if decide (vpre < min_promise vmax_t ts)%nat then [vpre] else [].
 
   (** Perform a context synchronization event *)
   Definition cse (imem : memoryMap) (mem : Memory.t) (tid : nat) (v : view)
@@ -2240,8 +2258,8 @@ Definition write_mem (addr : address) (size : N) (macc : mem_acc)
     observed before subsequent instruction fetch and execution.
 
     Non-deterministically chooses a view between the current dependencies
-    and [vmax_t], then updates [vcse] and adds a CSE marker to the local
-    event list. *)
+    and [vmax_t] among [TState.cse_candidates], then updates [vcse] and adds a
+    CSE marker to the local event list. *)
 Definition run_cse (vmax_t : view) : prom_mon () :=
   ts ← mget PPState.state;
   mem ← mget PPState.mem;
@@ -2250,7 +2268,7 @@ Definition run_cse (vmax_t : view) : prom_mon () :=
             ⊔ ts.(TState.vdsb) ⊔ ts.(TState.vmsr) in
   let vpre := IIS.strict iis ⊔ v in
   guard_discard (TState.no_promises_until vpre ts);;
-  vpost ← mchoosel $ TState.cse_candidates vpre vmax_t ts;
+  vpost ← mchoosel $ TState.cse_candidates mem tid vpre vmax_t ts;
   nts ← mlift $ TState.cse imem mem tid vpost ts;
   msetv PPState.state nts;;
   mset PPState.iis $ IIS.add vpost.
