@@ -2181,8 +2181,8 @@ Definition read_pte : prom_mon (bv 64) :=
 (** Performs a memory write for a thread [tid] at [addr]:
 
     - First attempt to fulfill an existing promises, or add a new one otherwise
-    - Compute the minimum view of the write
-    - Discard if the write is not compatible with that view or coherence checks
+    - Compute the minimum view of the write, including coherence
+    - Discard if the write is not compatible with that view
     - Discard if the write is supposed to be atomic, but other writes intervened
     - Discard if the write would make an outstanding promise unfulfillable
     - Update all the views that should be updated
@@ -2220,8 +2220,9 @@ Definition write_mem (addr : address) (size : N) (macc : mem_acc)
     ⊔ ts.(TState.vcse) ⊔ ts.(TState.vacq)
     ⊔ view_if is_release (ts.(TState.vrd) ⊔ ts.(TState.vwr)) in
   vdata ← mget (IIS.strict ∘ PPState.iis);
-  let vpre := vdata ⊔ ts.(TState.vspec) ⊔ vbob in
-  guard_discard (vpre < time ∧ ∀ a ∈ addrs, ts.(TState.coh) !!! a < time)%nat;;
+  let vcoh := TState.max_cohs addrs ts in
+  let vpre := vdata ⊔ ts.(TState.vspec) ⊔ vbob ⊔ vcoh in
+  guard_discard (vpre < time)%nat;;
   (* Writing after another outstanding overlapping promise would make it
      unfulfillable *)
   guard_discard (time ≤ TState.min_promise_to_footprint mem addr size ts)%nat;;
