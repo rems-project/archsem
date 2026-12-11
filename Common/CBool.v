@@ -155,6 +155,15 @@ Proof. tcclean. destruct r; naive_solver. Qed.
 #[global] Instance bool_unfold_Z_le z z' :
   BoolUnfold (z <? z')%Z (z < z')%Z := bool_unfold_reflect (Z.ltb_spec0 z z').
 
+(** CDestruct option to unfold booleans (coerced to [Prop]) with [BoolUnfold] *)
+Class CDestrBoolUnfold := {}.
+
+#[global] Instance cdestruct_bool_unfold `{CDestrBoolUnfold} g (b : bool) P :
+  BoolUnfold b P →
+  Unconvertible Prop b P →
+  CDestrSimpl g b P.
+Proof. by tcclean. Qed.
+
 
 
 (** * Decidable propositions ***)

@@ -39,7 +39,7 @@
 (******************************************************************************)
 
 From ASCommon Require Import Options.
-From ASCommon Require Import GRel Exec FMon StateT HVec Common.
+From ASCommon Require Import GRel Exec FMon StateT Common.
 
 Require Import ArmInst.
 
@@ -431,6 +431,21 @@ Proof.
   repeat case_split; cdestruct plvl |- ***.
 Qed.
 
+(** Encode a level as a 2-bit bitvector *)
+Definition level_to_bv (lvl : Level) : bv 2 := Z_to_bv 2 (Z.of_nat lvl).
+
+(** Decode a level from a 2-bit bitvector *)
+Definition level_of_bv (x : bv 2) : Level :=
+  match bv_unsigned x with
+  | 0%Z => 0%fin
+  | 1%Z => 1%fin
+  | 2%Z => 2%fin
+  | _ => 3%fin
+  end.
+
+Lemma level_of_to_bv lvl : level_of_bv (level_to_bv lvl) = lvl.
+Proof. repeat (inv_fin lvl; [reflexivity | intros lvl]). inv_fin lvl. Qed.
+
 (** ** Prefix helpers *)
 
 (** [level_length] is the translation-relevant part of an address for a given
@@ -623,69 +638,58 @@ Definition ttbr_root_table (val_ttbr : bv 64) : pn := bv_extract 12 36 val_ttbr.
 Module TLB.
   (** ** TLB types definitions *)
   (** *** Contexts *)
-  Module NDCtxt.
-    (** A TLB context consists of a level and this. Given that types of both
-        contexts and entries depend on the lvl, We split off non-level context
-        information into an independent record. The actual context is a
-        dependent pair of a level and context *)
-    Record t (lvl : Level) :=
+  Module Ctxt.
+    (** A TLB context consists of a level, whether the VA is in the upper or
+        lower range, a VA prefix whose size depends on the level, and an
+        optional ASID (None for global entries) *)
+    Record t :=
       make {
+          lvl : Level;
           upper : bool;
           va : prefix lvl;
           asid : option (bv 16);
         }.
-    Arguments make {_} _ _ _.
-    Arguments upper {_}.
-    Arguments va {_}.
-    Arguments asid {_}.
 
-    #[global] Instance eq_dec lvl : EqDecision (t lvl).
-    Proof. solve_decision. Defined.
+    #[export] Instance eq_dec : EqDecision t.
+    Proof. intros [] []. decide_eq. Defined.
 
-    #[global] Instance eqdep_dec : EqDepDecision t.
-    Proof. intros ? ? ? [] []. decide_jmeq. Defined.
-
-    #[export] Instance count lvl : Countable (t lvl).
+    (** Encoding as a single 56-bit bitvector, from LSB to MSB: level (2 bits),
+        upper (1 bit), ASID presence (1 bit), ASID (16 bits), VA (36 bits) *)
+    #[export] Instance count : Countable t.
     Proof.
       eapply (inj_countable'
-                (fun ndctxt =>
-                   let upper : bv 1 := bool_to_bv 1 ndctxt.(upper) in
-                   let va := bv_zero_extend 36 ndctxt.(va) in
+                (fun ctxt =>
+                   let lvl := level_to_bv ctxt.(lvl) in
+                   let upper : bv 1 := bool_to_bv 1 ctxt.(upper) in
                    let asid : bv 17 :=
-                     if ndctxt.(asid) is Some asid
+                     if ctxt.(asid) is Some asid
                      then bv_concat 17 asid (1%bv : bv 1)
                      else 0%bv
-                   in bv_concat 54 (bv_concat 53 asid va) upper)
+                   in
+                   let va := bv_zero_extend 36 ctxt.(va) in
+                   bv_concat 56 (bv_concat 54 (bv_concat 53 va asid) upper) lvl)
                 (fun x =>
-                   let upper : bool := bv_extract 0 1 x =? 1%bv in
-                   let va := bv_extract 0 _ (bv_extract 1 36 x) in
+                   let lvl := level_of_bv (bv_extract 0 2 x) in
+                   let upper : bool := bv_extract 2 1 x =? 1%bv in
                    let asid :=
-                     if bv_extract 37 1 x =? 1%bv
-                     then Some (bv_extract 38 16 x)
+                     if bv_extract 3 1 x =? 1%bv
+                     then Some (bv_extract 4 16 x)
                      else None
-                   in make upper va asid
+                   in
+                   let va := bv_extract 0 _ (bv_extract 20 36 x) in
+                   make lvl upper va asid
                 )).
       abstract (
-        intros [upper va asid];
+        intros [lvl upper va asid]; cbn;
+        (* Decode the level first, as the type of va depends on it *)
+        match goal with |- context [level_of_bv (bv_extract 0 2 ?e)] =>
+          assert (bv_extract 0 2 e = level_to_bv lvl) as -> by bv_solve' end;
+        rewrite level_of_to_bv;
         use (prefix_bits_36 lvl);
         cdestruct |- *** #CDestrMatch #CDestrSplitGoal; bv_solve').
     Defined.
-  End NDCtxt.
-  Export (hints) NDCtxt.
-
-  (** The full context with both the Level and the rest (upper, va, asid) *)
-  Module Ctxt.
-    Definition t := {lvl : Level & NDCtxt.t lvl}.
-    Definition make (lvl : Level) (upper : bool) (va : prefix lvl)
-        (asid : option (bv 16)) : t :=
-      existT lvl (NDCtxt.make upper va asid).
-    Definition lvl : t → Level := projT1.
-    Definition nd (ctxt : t) : NDCtxt.t (lvl ctxt) := projT2 ctxt.
-    Definition upper (ctxt : t) : bool := NDCtxt.upper (nd ctxt).
-    Definition va (ctxt : t) : prefix (lvl ctxt) := NDCtxt.va (nd ctxt).
-    Definition asid (ctxt : t) : option (bv 16) := NDCtxt.asid (nd ctxt).
   End Ctxt.
-  #[export] Typeclasses Transparent Ctxt.t.
+  Export (hints) Ctxt.
 
   (** *** Entries *)
   (** A TLB entry that records everything needed to replay the translation
@@ -712,6 +716,13 @@ Module TLB.
                         (fun x => make lvl x.1 x.2)).
       abstract sauto.
     Defined.
+
+    #[export] Instance ctrans_entry : CTrans t :=
+      λ x y e ent,
+        make y ent.(val_ttbr) (ctrans (f_equal (λ l : Level, S l) e) ent.(ptes)).
+
+    #[export] Instance ctrans_entry_simpl : CTransSimpl t.
+    Proof. intros ? ? []. unfold ctrans, ctrans_entry. cbn. by simp ctrans. Qed.
 
     Definition pte {lvl} (tlbe : t lvl) := Vector.last tlbe.(ptes).
 
@@ -758,7 +769,6 @@ Module TLB.
     #[export] Typeclasses Transparent ctxt.
     Definition lvl (fe : t) : Level := Ctxt.lvl (ctxt fe).
     #[export] Typeclasses Transparent lvl.
-    Definition ndctxt (fe : t) : NDCtxt.t (lvl fe) := fe |> ctxt |> projT2.
     Definition upper (fe : t) : bool := Ctxt.upper (ctxt fe).
     Definition va (fe : t) : prefix (lvl fe) := Ctxt.va (ctxt fe).
     Definition vpn (fe : t) : prefix (lvl fe) := Ctxt.va (ctxt fe).
@@ -780,9 +790,6 @@ Module TLB.
         (ptes fe) !!! (plvl : nat) |> next_table
       else ttbr fe |> ttbr_root_table.
     Definition next_table (fe : t) : pn := Entry.next_table (entry fe).
-
-    Definition make_nd (lvl : Level) (nd: NDCtxt.t lvl) (entry : Entry.t lvl) : t :=
-      existT (existT lvl nd) entry.
 
     (** Make a root level TLB entry for the given parameters *)
     Definition make0 (upper : bool) (idx : prefix 0%fin) (asid : bv 16)
@@ -812,22 +819,32 @@ Module TLB.
   (** This is the part of the TLB indexed by VA, currently we assume
       [FEAT_nTLBPA], so there is no PA-indexed TLB, but that might change *)
   Module VATLB.
-    (** For every level and context we store a list of entry that each have a
-        list of events. Entries should never be removed, invalidation is just do
-        by adding a TLBI event to the entry event list *)
-    (* TODO: Consider moving to have just a context and using a dmap *)
-    Definition T (lvl : Level) :=
-      gmap (NDCtxt.t lvl) (list (Entry.t lvl * Entry.events)).
-    #[export] Typeclasses Transparent T.
-    Definition t := hvec T.
+    (** For every context we store a list of entry that each have a list of
+        events. Entries should never be removed, invalidation is just done by
+        adding a TLBI event to the entry event list *)
+    Definition Entries (ctxt : Ctxt.t) :=
+      list (Entry.t (Ctxt.lvl ctxt) * Entry.events).
+    #[export] Typeclasses Transparent Entries.
+
+    #[export] Instance ctrans_entries : CTrans Entries :=
+      λ x y e l,
+        map (λ '(entry, events), (ctrans (f_equal Ctxt.lvl e) entry, events)) l.
+
+    #[export] Instance ctrans_entries_simpl : CTransSimpl Entries.
+    Proof.
+      intros ? ? l. unfold ctrans, ctrans_entries.
+      induction l as [|[] ? IH]; cbn; [done|]. rewrite IH. by simp ctrans.
+    Qed.
+
+    Definition t := dmap Ctxt.t Entries.
+    #[export] Typeclasses Transparent t.
 
     (** The empty VATLB *)
-    Definition init : t := hvec_func (fun lvl => ∅).
+    Definition init : t := ∅.
 
     (** Get all entries (and their events) for a context *)
-    Definition get (ctxt : Ctxt.t) (vatlb : t) :
-        list (Entry.t (Ctxt.lvl ctxt) * Entry.events) :=
-      (hget (Ctxt.lvl ctxt) vatlb) !! (Ctxt.nd ctxt) |> default [].
+    Definition get (ctxt : Ctxt.t) (vatlb : t) : Entries ctxt :=
+      vatlb !d! ctxt |> default [].
 
     (** Get all full entries (and their events) for a context. All full entries
         will contain the input context *)
@@ -836,16 +853,9 @@ Module TLB.
 
     (** Alter the entry list for a given context. Entries should generally not
         be deleted, but this is not enforced*)
-    Definition alter_entries (ctxt : Ctxt.t)
-        (f : list (Entry.t (Ctxt.lvl ctxt) * Entry.events) →
-             list (Entry.t (Ctxt.lvl ctxt) * Entry.events))
+    Definition alter_entries (ctxt : Ctxt.t) (f : Entries ctxt → Entries ctxt)
         (vatlb : t) : t :=
-      let lvl := Ctxt.lvl ctxt in
-      let nd := Ctxt.nd ctxt in
-      hset lvl (partial_alter
-                  (λ x, if x is Some m then Some (f m) else Some (f []))
-                  nd (hget lvl vatlb))
-        vatlb.
+      dmap_partial_alter ctxt (λ x, Some (f (default [] x))) vatlb.
 
     (** Get the events of a full entry *)
     #[export] Instance lookup_fe : Lookup FE.t Entry.events t :=
@@ -863,33 +873,20 @@ Module TLB.
     (** Apply [f] to the events of every entry of the TLB. This traverses the
         whole TLB structure once. *)
     Definition map_fe (f : FE.t → Entry.events → Entry.events) (vatlb : t) : t :=
-      hmap (λ lvl,
-          imap (M := gmap _) (λ ndctxt,
-              map (λ '(entry, events),
-                  (entry, f (FE.make_nd lvl ndctxt entry) events))))
+      dmap_map (F := Entries) (F' := Entries) (λ ctxt,
+          map (λ '(entry, events),
+              (entry, f (existT ctxt entry) events)))
         vatlb.
 
     (** Collect all full entries satisfying a property *)
     Definition collect_fe (P : FE.t → Prop) `{∀ fe, Decision (P fe)} (vatlb : t) :
         list FE.t  :=
-      foldl (λ acc lvl,
-          map_fold (λ ndctxt entries acc,
-              foldl (λ acc '(entry, _),
-                  let fe := FE.make_nd lvl ndctxt entry in
-                  if bool_decide (P fe) then fe :: acc else acc)
-                acc entries)
-            acc (hget lvl vatlb))
-        [] (enum Level).
-
-    (** List all entries of the TLB, grouped by context: each element pairs
-        a context with all of its entries and their events. *)
-    Definition entries_by_ctxt (vatlb : t)
-        : list { ctxt : Ctxt.t & list (Entry.t (Ctxt.lvl ctxt) * Entry.events) } :=
-      foldl (λ acc lvl,
-          map_fold (λ ndctxt (entries : list (Entry.t lvl * Entry.events)) acc,
-              existT (existT lvl ndctxt : Ctxt.t) entries :: acc)
-            acc (hget lvl vatlb))
-        [] (enum Level).
+      dmap_fold (λ '(existT ctxt entries) acc,
+          foldl (λ acc '(entry, _),
+              let fe : FE.t := existT ctxt entry in
+              if bool_decide (P fe) then fe :: acc else acc)
+            acc entries)
+        [] vatlb.
 
   End VATLB.
   Export (hints) VATLB.
@@ -2718,34 +2715,24 @@ Section BBM.
   (** For each global context, the list of all global entries (and their
       events) in strictly later level contexts below it. A context has a bucket
       even if it doesn't have any entries itself. *)
-  Definition GDesc (lvl : Level) :=
-    gmap (NDCtxt.t lvl) (list (FE.t * Entry.events)).
-  #[local] Typeclasses Transparent GDesc.
-  Definition gdesc := hvec GDesc.
+  Definition gdesc := gmap Ctxt.t (list (FE.t * Entry.events)).
+  #[local] Typeclasses Transparent gdesc.
 
-  (** Get the global descendants of a context *)
-  Definition gdesc_get (ctxt : Ctxt.t) (gd : gdesc) :
-      list (FE.t * Entry.events) :=
-    (hget (Ctxt.lvl ctxt) gd) !! (Ctxt.nd ctxt) |> default [].
-
-  (** Build the global descendants map from the result of
-      [VATLB.entries_by_ctxt] *)
+  (** Build the global descendants map from the list of all contexts of the
+      VATLB with their entries (as given by [dmap_to_list]) *)
   Definition global_descendants
-      (entries_by_ctxt : list { ctxt : Ctxt.t &
-                                list (Entry.t (Ctxt.lvl ctxt) * Entry.events) })
+      (ctxt_entries : list { ctxt : Ctxt.t & VATLB.Entries ctxt })
       : gdesc :=
     foldl (λ (gd : gdesc) '(existT ctxt entries),
         if Ctxt.asid ctxt is Some _ then gd else
         let fes := map (λ '(e, evs), (existT ctxt e : FE.t, evs)) entries in
         foldl (λ (gd : gdesc) (plvl : Level),
             if decide (plvl < Ctxt.lvl ctxt) then
-              let pnd : NDCtxt.t plvl := Ctxt.nd (ctxt_parent ctxt plvl None) in
-              hset plvl (partial_alter
-                           (λ x, Some (fes ++ default [] x))
-                           pnd (hget plvl gd)) gd
+              partial_alter (λ x, Some (fes ++ default [] x))
+                (ctxt_parent ctxt plvl None) gd
             else gd)
           gd (enum Level))
-      (hvec_func (λ _, ∅)) entries_by_ctxt.
+      ∅ ctxt_entries.
 
   (** Check that [f] holds for all pairs of elements of [l] *)
   Fixpoint for_all_pairs {A} (f : A → A → result string bool) (l : list A)
@@ -2761,7 +2748,7 @@ Section BBM.
   Definition check_tlb (tlb : TLB.t) : result string bool :=
     let vatlb := tlb.(vatlb) in
     let tmax := length mem in
-    let ebc := VATLB.entries_by_ctxt vatlb in
+    let ebc := dmap_to_list vatlb in
     let gdesc := global_descendants ebc in
     for existT ctxt entries in ebc do
       let lvl := Ctxt.lvl ctxt in
@@ -2788,7 +2775,7 @@ Section BBM.
          the same time as [evs] *)
       let global_child_conflict (evs : Entry.events) : Prop :=
         is_Some asid ∧
-        ∃ '(ge, gevs) ∈ gdesc_get (ctxt_parent ctxt lvl None) gdesc,
+        ∃ '(ge, gevs) ∈ gdesc !!! ctxt_parent ctxt lvl None,
           time_overlaps tmax evs gevs = true in
       (* For both table and final entries, check for a global entry at the same
          level or any ancestor level. Run the other two checks only for final entries. *)
