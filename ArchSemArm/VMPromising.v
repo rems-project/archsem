@@ -744,9 +744,12 @@ Module TLB.
 
     (** The list of events that happened to an entry. This should be sorted in
         decreasing order, most recent event first. The invariant should be:
-        - If a TLBI then a load happen at the same timestamp, that means the
-          TLBI invalidated the entry but it was still reachable in memory so it
-          was immediately reloaded.
+        - If a TLBI then a load happen at the same timestamp, that means either
+          the TLBI invalidated the entry but it was still reachable in memory
+          so it was immediately reloaded, or the entry was already invalid and
+          a root activated at that timestamp made it reachable again. The two
+          cases are distinguished by whether the event before the TLBI is a
+          load.
         - It should not be possible to reach any other group of multiple
           events at the same timestamp.
         - It should not be possible to have multiple consecutive loads
@@ -1362,9 +1365,13 @@ Module TLB.
                   Result.make ttbr path tload tmax inv_time ::
                     get_results_from_events ttbr path tl tmin tmax inv_time
               in
-              if tl is (Entry.Tlbi tidt, ttlbi) :: tl' then
+              if tl is (Entry.Tlbi tidt, ttlbi) :: (((Entry.Load, _) :: _) as tl')
+              then
                 if decide (tload = ttlbi ∧ (ifetch ∨ tidt = tid)) then
-                  (* Merge the current range and the next *)
+                  (* Merge the current range and the next. This is only valid
+                     if the entry was active just before the TLBI. Otherwise
+                     the reload is not a TLBI reload but e.g. the activation of
+                     a new root *)
                   get_results_from_events ttbr path tl' tmin tmax inv_time
                 else normal ()
               else normal ()
