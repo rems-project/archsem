@@ -671,13 +671,20 @@ Module GenPromising (Arch : Arch) (Inter : InterfaceT Arch)
           exploration. Returns [StoppedEarly] if the thread state guarantees
           that no new promise can be found anymore, which also means that this
           run cannot reach a final state. [fuel] is the maximum number of
-          instructions to be run.*)
+          instructions to be run.
+
+          Runs that end with previous promises still outstanding are discarded:
+          they cannot certify any new promise. This holds for [StoppedEarly]
+          because the view of any further event is above [base], so it's too
+          late to fulfill any promise already in memory. *)
       Fixpoint run_to_termination (fuel : nat) (base : nat) :
           Exec.t (list mEvent * PPState.t tState mEvent iis) string RunEnd :=
         ts ← mget (PPState.state ∘ snd);
         if decide (base < prom.(tState_min_new_prom_view) ts)%nat then
+          guard_discard (prom.(tState_nopromises) ts);;
           mret StoppedEarly
         else if terminated_ts prom (term !!! tid) ts then
+          guard_discard (prom.(tState_nopromises) ts);;
           mret Terminated
         else
           match fuel with
@@ -834,17 +841,11 @@ Module GenPromising (Arch : Arch) (Inter : InterfaceT Arch)
         mSetv (PFMake nst cache);;
         mret None
       | 1 =>
-        (* Everything below is per-thread, so each thread's final states are
-           checked and projected to their registers before taking the cartesian
-           product, which would otherwise blow up *)
-        (* Final states of each thread without outstanding promises *)
-        let finals :=
-          vmap (λ res,
-              filter (λ ts, prom.(tState_nopromises) ts = true)
-                (final_states res)) execution_results in
+        (* Final thread states of each thread *)
+        let finals := vmap final_states execution_results in
         (* If a thread has no possible final state, there is no final state *)
         guard_discard' (∀ tid, finals !!! tid ≠ []);;
-        (* Run the end-of-execution check once per thread state *)
+        (* Run the end-of-execution check on each final thread state *)
         let checked :=
           vimap (λ tid tss,
               map (λ ts,
