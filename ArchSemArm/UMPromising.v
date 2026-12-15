@@ -212,6 +212,10 @@ Module TState.
   Definition update_cohs (avs : list (address * view)) (ts : t) : t :=
     foldr (λ '(a, v), update_coh a v) ts avs.
 
+  (** Max coherence view across a range of byte addresses *)
+  Definition max_cohs (addrs : list address) (ts : t) : view :=
+    foldr max 0%nat (map (λ a, ts.(coh) !!! a) addrs).
+
   (** Updates the forwarding bank for an address. *)
   Definition set_fwdb (addr : address) (fi : FwdItem.t) : t → t :=
     set fwdb (insert addr fi).
@@ -377,8 +381,8 @@ Definition read_mem (addr : address) (size : N) (macc : mem_acc) (imem : memoryM
 (** Performs a memory write for a thread [tid] at [addr]:
 
     - First attempt to fulfill an existing promises, or add a new one otherwise
-    - Compute the minimum view of the write
-    - Discard if the write is not compatible with that view or coherence checks
+    - Compute the minimum view of the write, including coherence
+    - Discard if the write is not compatible with that view
     - Discard if the write is supposed to be atomic, but other writes intervened
     - Discard if the write would make an outstanding promise unfulfillable
     - Update all the views that should be updated
@@ -411,8 +415,9 @@ Definition write_mem (tid : nat) (addr : address) (size : N) (macc : mem_acc)
     ts.(TState.vdmbst) ⊔ ts.(TState.vdmb) ⊔ ts.(TState.visb) ⊔ ts.(TState.vacq)
     ⊔ view_if is_release (ts.(TState.vrd) ⊔ ts.(TState.vwr)) in
   vdata ← mget (IIS.strict ∘ PPState.iis);
-  let vpre := vdata ⊔ ts.(TState.vcap) ⊔ vbob in
-  guard_discard (vpre < time ∧ ∀ a ∈ addrs, ts.(TState.coh) !!! a < time)%nat;;
+  let vcoh := TState.max_cohs addrs ts in
+  let vpre := vdata ⊔ ts.(TState.vcap) ⊔ vbob ⊔ vcoh in
+  guard_discard (vpre < time)%nat;;
   (* Writing after another outstanding overlapping promise would make it
      unfulfillable *)
   guard_discard (time ≤ TState.min_promise_to_footprint mem addr size ts)%nat;;
