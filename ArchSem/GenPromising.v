@@ -740,6 +740,14 @@ Module GenPromising (Arch : Arch) (Inter : InterfaceT Arch)
           final_states:=tstates;
           errors:=errors;
           out_of_fuel:=out_of_fuel|}.
+
+      (** Check that an enumeration found at least one behaviour. *)
+      Definition has_behaviour (res : EnumerationResult) : bool :=
+        out_of_fuel res
+        || negb (is_emptyb (promises res))
+        || negb (is_emptyb (final_states res))
+        || negb (is_emptyb (errors res)).
+
     End EnumerateResult.
 
     (** Choose one of the promises of an enumeration result, filtered against
@@ -828,6 +836,14 @@ Module GenPromising (Arch : Arch) (Inter : InterfaceT Arch)
             if enum_cache pst !!! tid is Some res then res
             else enumerate_results tid (initmem st) fuel ts (events st)
           ) (tstates st) in
+      (* If a thread has no behaviour, there is not point in keeping exploring
+         the other threads. The only way it can have no behaviour (assuming the
+         ISA always has a behaviour), is if it can't fulfil its outstanding
+         promises. Hence adding new promises can't make it have a normal
+         behaviour again. It could make it have new errors though, so this might
+         prune some error in some corner cases, mathematically correct error
+         (UB) management is future work *)
+      guard_discard' (∀ tid, has_behaviour (execution_results !!! tid));;
       opt ← mchoosel (seq 0 4);
       match opt : nat with
       | 0 =>
