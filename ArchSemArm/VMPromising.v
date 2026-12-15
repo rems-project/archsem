@@ -894,56 +894,20 @@ Module TLB.
   End VATLB.
   Export (hints) VATLB.
 
+  (** A tagged root entry [(tag, val_ttbr, upper)] *)
+  Definition root := (bv 16 * bv 64 * bool)%type.
+  #[export] Typeclasses Transparent root.
+
   Record t :=
     make {
         vatlb : VATLB.t;
-
-        (** Map from physical page numbers to the list of 8-byte aligned addresses
-            that are present in memory. This is immutable during execution. *)
-        pte_present : gmap pn (list (bv 9));
 
         (** Map from physical page numbers to TLB entries that point to them *)
         next_table_cache : gmap pn (list FE.t);
 
         (** Roots active at the end of memory, with their visibility times. *)
-        asid_roots : list ((bv 16 * bv 64 * bool) * nat);
-
-        (** ETS level. Cannot be dynamically changed in this model. ETS1 is
-            deprecated by Arm and behaves the same as ETS0 *)
-        ets : N;
+        roots : list (root * nat);
       }.
-
-  (** Compute the [pte_present] field from the initial memory: for each physical
-      page, the list of 8-byte slots of that page (identified by their index in
-      the page) whose 8 bytes are all present in [init].  *)
-  Definition get_pte_present (init : memoryMap) : gmap pn (list (bv 9)) :=
-    (* For each page and each 8-byte slot of that page, count how many of its
-       bytes are in [init]. Since each address is visited once, a slot is fully
-       present exactly when its count reaches 8 *)
-    let counts : gmap pn (gmap (bv 9) N) :=
-      map_fold
-        (λ pa _ acc,
-          (* Physical addresses above 2^48 are not covered by any page number *)
-          if bool_decide (bv_extract 48 pa_unused_bits pa = 0%bv) then
-            partial_alter
-              (λ slots,
-                slots |> default ∅
-                      |> partial_alter
-                           (λ cnt, cnt |> default 0%N |> N.succ |> Some)
-                           (bv_extract 3 9 pa)
-                      |> Some)
-              (pa_to_pn pa) acc
-          else acc)
-        ∅ init
-    in
-    omap
-      (λ slots,
-        let idxs :=
-          map_fold
-            (λ idx cnt acc, if bool_decide (cnt = 8%N) then idx :: acc else acc)
-            [] slots
-        in if idxs is [] then None else Some (reverse idxs))
-      counts.
 
 
   (** ** TLB filling *)
@@ -952,7 +916,8 @@ Module TLB.
   Notation tlb_mon := (stateT t (result string)).
 
   Section TLBFill.
-    Context (tid : nat) (imem : memoryMap) (mem : Memory.t).
+    Context (tid : nat) (imem : memoryMap) (mem : Memory.t)
+            (pte_present : gmap pn (list (bv 9))).
 
     (** *** TLB filling for an event *)
     (** TLB filling at a specific time. All function assume that the TLB is
@@ -981,11 +946,11 @@ Module TLB.
 
       (** Return a list of newly reachable level 0 entries (and add them) from a
           list of register contexts (asid, root, upper) *)
-      Definition fill_root (asid_roots : list (bv 16 * bv 64 * bool)) :
+      Definition fill_root (asid_roots : list root) :
           tlb_mon (list FE.t) :=
         for (asid, val_ttbr, upper) in asid_roots do
           let lvl0_pn := ttbr_root_table val_ttbr in
-          indexes ← mget ((.!!!lvl0_pn) ∘ pte_present);
+          let indexes := pte_present !!! lvl0_pn in
           for idx in indexes do
             let pte_addr := index_table lvl0_pn idx in
             if Memory.read_word pte_addr imem mem time is Ok memval then
@@ -1007,7 +972,7 @@ Module TLB.
       Definition fill_from_entry (entry : FE.t) : tlb_mon (list FE.t) :=
         guard_or "Fill_from_entry should only take tables" (FE.is_table entry);;
         let next_pn := FE.next_table entry in
-        indexes ← mget ((.!!!next_pn) ∘ pte_present);
+        let indexes := pte_present !!! next_pn in
         clvl ← othrow "Filling from level 3 entry" (child_lvl (FE.lvl entry));
         for idx in indexes do
           let pte_addr := index_table next_pn idx in
@@ -1046,7 +1011,7 @@ Module TLB.
 
       (** Fill all entries reachable from a list of register contexts (asid,
           root, upper) *)
-      Definition fill_from_roots (asid_roots : list (bv 16 * bv 64 * bool)) : tlb_mon () :=
+      Definition fill_from_roots (asid_roots : list root) : tlb_mon () :=
         entries ← fill_root asid_roots;
         fill_from_entries entries.
 
@@ -1064,7 +1029,7 @@ Module TLB.
       (** Update the TLB for the write that is present at [time] based on the
           provided context roots (asid, root, upper). This assumes that [write]
           is indeed the event that happened at [time] *)
-      Definition fill_write (asid_roots : list (bv 16 * bv 64 * bool))
+      Definition fill_write (asid_roots : list root)
           (write : Msg.t) : tlb_mon () :=
         let addr := Msg.addr write in
         let page := pa_to_pn addr in
@@ -1120,7 +1085,7 @@ Module TLB.
 
           The reloading strategy is different depending on whether this is a
           last-level TLBI or not *)
-      Definition fill_tlbi (asid_roots : list (bv 16 * bv 64 * bool))
+      Definition fill_tlbi (asid_roots : list root)
           (tlbi : TLBI.t) : tlb_mon () :=
         let last := TLBI.last tlbi in
         let tid := TLBI.tid tlbi in
@@ -1155,7 +1120,7 @@ Module TLB.
       (** Updates the TLB for the event that is present at [time] based on the
           provided context roots (asid, root, upper). This assumes that [ev] is
           indeed the event that happened at [time] *)
-      Definition fill_event (asid_roots : list (bv 16 * bv 64 * bool))
+      Definition fill_event (asid_roots : list root)
           (ev : Ev.t) : tlb_mon () :=
         match ev with
         | Ev.Msg msg => fill_write asid_roots msg
@@ -1177,7 +1142,7 @@ Module TLB.
 
     (** Load [tmin..tmax], activating roots after the event at their timestamp.
         Assumes the TLB is loaded up to [tmin] excluded and [length mem = tmax]. *)
-    Fixpoint fill_from_btw (asid_roots : list ((bv 16 * bv 64 * bool) * nat))
+    Fixpoint fill_from_btw (asid_roots : list (root * nat))
         (tmin tmax : nat) (mem : Memory.t) : tlb_mon () :=
       if decide (tmax < tmin) then mret () else
       if tmax is S ntmax then
@@ -1192,7 +1157,7 @@ Module TLB.
 
     (** Load from [time] to the end of memory.
         Assumes the TLB is loaded up to [time] excluded. *)
-    Definition fill_from (asid_roots : list ((bv 16 * bv 64 * bool) * nat))
+    Definition fill_from (asid_roots : list (root * nat))
         (time : nat) : tlb_mon () :=
       fill_from_btw asid_roots time (length mem) mem.
 
@@ -1218,57 +1183,38 @@ Module TLB.
         then [(asid, ttbr0, false, time); (asid, ttbr1, true, time)]
         else [(asid, ttbr0, false, time)]
       in
-      msetv asid_roots asid_roots';;
+      msetv roots asid_roots';;
       fill_from asid_roots' (S time).
 
     (** Adds a new root context to the TLB at time [time] (Which means that new
         context is visible after that [time]. This is done by sytem register
         writes *)
-    Definition fill_asid_root (asid_root : bv 16 * bv 64 * bool) (time : nat) :
+    Definition fill_asid_root (asid_root : root) (time : nat) :
         tlb_mon () :=
       (* TLBIs can affect every root, so roll back and refill them together. *)
       roll_back time;;
-      mset asid_roots ((asid_root, time)::.);;
+      mset roots ((asid_root, time)::.);;
       fill_from_roots time [asid_root];;
-      roots ← mget asid_roots;
-      fill_from roots (S time).
+      rs ← mget roots;
+      fill_from rs (S time).
 
     (** Adds a new event at the end of memory. This is called whenever a promise
         is made. *)
     Definition fill_promise (ev : Ev.t) : tlb_mon () :=
-      asid_roots ← mget asid_roots;
-      fill_event (length mem) asid_roots.*1 ev.
+      rs ← mget roots;
+      fill_event (length mem) rs.*1 ev.
 
   End TLBFill.
 
 
   (** ** TLB initialisation *)
 
-  (** Get the ETS value from the initial register map *)
-  Definition get_ets (iregs : registerMap) : result string N :=
-  mmfr1 ← othrow "ETS is indicated in the ID_AA64MMFR1_EL1 register value" $
-    reg_lookup ID_AA64MMFR1_EL1 iregs;
-  mmfr1 |> bv_extract 36 4 |> bv_unsigned |> Z.to_N |> mret.
-
-  (** Returns an intial TLB value for an initial state. Assumes Regime_EL10 for
-      now, will need to be updated when supporting multiple regimes *)
-  Definition init (tid : nat) (imem : memoryMap) (iregs : registerMap) :
-      result string t :=
-    tcr_val ← othrow "TCR_EL1 is not set" $ reg_lookup TCR_EL1 iregs;
-    guard_or "TCR_EL1.A1 = 1 is not supported" (bv_extract 22 1 tcr_val = 0%bv);;
-    ttbr0 ← othrow "TTBR0_EL1 not set" $ reg_lookup TTBR0_EL1 iregs;
-    let asid := bv_extract 48 16 ttbr0 in
-    let asid_roots :=
-      (** If the TTBR1 doesn't exist, we just don't use the upper address space,
-      in that same way that if a PTE is missing we don't load it. If a upper VA
-      is used the model will crash saying there is no entry for that VA *)
-      if reg_lookup TTBR1_EL1 iregs is Some ttbr1
-      then [((asid, ttbr0, false), 0%nat); ((asid, ttbr1, true), 0%nat)]
-      else [((asid, ttbr0, false), 0%nat)]
-    in
-    ets ← get_ets iregs;
-    make VATLB.init (get_pte_present imem) ∅ asid_roots ets
-    |> fill_from_roots imem [] 0 asid_roots.*1
+  (** Initialize and populate a single-stage TLB at time 0 from its initial
+      roots. *)
+  Definition init (imem : memoryMap) (pte_present : gmap pn (list (bv 9)))
+      (init_roots : list (root * nat)) : result string t :=
+    make VATLB.init ∅ init_roots
+    |> fill_from_roots imem [] pte_present 0 init_roots.*1
     |$> fst.
 
 
@@ -1468,6 +1414,120 @@ Export (hints) TLB.
 
 Module VATLB := TLB.VATLB.
 
+(** ** Thread-level TLB container *)
+
+(** Thread-level container holding the per-stage TLB(s), shared immutable
+    memory metadata ([pte_present]), and architecture configuration ([ets]). *)
+Module TLBs.
+  Record t :=
+    make {
+        s1 : TLB.t;
+
+        (** Map from physical page numbers to the list of 8-byte aligned addresses
+            that are present in memory. This is immutable during execution. *)
+        pte_present : gmap pn (list (bv 9));
+
+        (** ETS level. Cannot be dynamically changed in this model. ETS1 is
+            deprecated by Arm and behaves the same as ETS0 *)
+        ets : N;
+      }.
+
+  (** Compute the [pte_present] field from the initial memory: for each physical
+      page, the list of 8-byte slots of that page (identified by their index in
+      the page) whose 8 bytes are all present in [init]. *)
+  Definition get_pte_present (init : memoryMap) : gmap pn (list (bv 9)) :=
+    (* For each page and each 8-byte slot of that page, count how many of its
+       bytes are in [init]. Since each address is visited once, a slot is fully
+       present exactly when its count reaches 8 *)
+    let counts : gmap pn (gmap (bv 9) N) :=
+      map_fold
+        (λ pa _ acc,
+          (* Physical addresses above 2^48 are not covered by any page number *)
+          if bool_decide (bv_extract 48 pa_unused_bits pa = 0%bv) then
+            partial_alter
+              (λ slots,
+                slots |> default ∅
+                      |> partial_alter
+                           (λ cnt, cnt |> default 0%N |> N.succ |> Some)
+                           (bv_extract 3 9 pa)
+                      |> Some)
+              (pa_to_pn pa) acc
+          else acc)
+        ∅ init
+    in
+    omap
+      (λ slots,
+        let idxs :=
+          map_fold
+            (λ idx cnt acc, if bool_decide (cnt = 8%N) then idx :: acc else acc)
+            [] slots
+        in if idxs is [] then None else Some (reverse idxs))
+      counts.
+
+  (** Get the ETS value from the initial register map *)
+  Definition get_ets (iregs : registerMap) : result string N :=
+    mmfr1 ← othrow "ETS is indicated in the ID_AA64MMFR1_EL1 register value" $
+      reg_lookup ID_AA64MMFR1_EL1 iregs;
+    mmfr1 |> bv_extract 36 4 |> bv_unsigned |> Z.to_N |> mret.
+
+  Notation tlbs_mon := (stateT t (result string)).
+
+  Definition run_s1 (upd : gmap pn (list (bv 9)) → stateT TLB.t (result string) ()) :
+      tlbs_mon () :=
+    present ← mget pte_present;
+    stlb ← mget s1;
+    '(nstlb, _) ← mlift $ upd present stlb;
+    msetv s1 nstlb.
+
+  (** Returns an initial TLB container for an initial state. Assumes
+      Regime_EL10 for now, will need to be updated when supporting multiple
+      regimes *)
+  Definition init (tid : nat) (imem : memoryMap) (iregs : registerMap) :
+      result string t :=
+    tcr_val ← othrow "TCR_EL1 is not set" $ reg_lookup TCR_EL1 iregs;
+    guard_or "TCR_EL1.A1 = 1 is not supported" (bv_extract 22 1 tcr_val = 0%bv);;
+    ttbr0 ← othrow "TTBR0_EL1 not set" $ reg_lookup TTBR0_EL1 iregs;
+    let asid := bv_extract 48 16 ttbr0 in
+    let asid_roots :=
+      (** If the TTBR1 doesn't exist, we just don't use the upper address space,
+      in that same way that if a PTE is missing we don't load it. If a upper VA
+      is used the model will crash saying there is no entry for that VA *)
+      if reg_lookup TTBR1_EL1 iregs is Some ttbr1
+      then [((asid, ttbr0, false), 0%nat); ((asid, ttbr1, true), 0%nat)]
+      else [((asid, ttbr0, false), 0%nat)]
+    in
+    ets ← get_ets iregs;
+    let present := get_pte_present imem in
+    s1 ← TLB.init imem present asid_roots;
+    mret (make s1 present ets).
+
+  Definition fill_event (tid : nat) (imem : memoryMap) (mem : Memory.t)
+      (time : nat) (asid_roots : list TLB.root) (ev : Ev.t) : tlbs_mon () :=
+    run_s1 (λ present, TLB.fill_event tid imem mem present time asid_roots ev).
+
+  Definition roll_back (time : nat) : tlbs_mon () :=
+    run_s1 (λ _, TLB.roll_back time).
+
+  Definition fill_cse (tid : nat) (imem : memoryMap) (mem : Memory.t)
+      (time : nat) (ttbr0 : bv 64) (ttbr1 : option (bv 64)) : tlbs_mon () :=
+    run_s1 (λ present, TLB.fill_cse tid imem mem present time ttbr0 ttbr1).
+
+  Definition fill_asid_root (tid : nat) (imem : memoryMap) (mem : Memory.t)
+      (asid_root : TLB.root) (time : nat) : tlbs_mon () :=
+    run_s1 (λ present, TLB.fill_asid_root tid imem mem present asid_root time).
+
+  Definition fill_promise (tid : nat) (imem : memoryMap) (mem : Memory.t)
+      (ev : Ev.t) : tlbs_mon () :=
+    run_s1 (λ present, TLB.fill_promise tid imem mem present ev).
+
+  Definition lookup (tid : nat) (imem : memoryMap) (mem : Memory.t)
+      (tlbs : t) (ifetch upper : bool) (vpn : pn)
+      (tmin_ok tmin_unc tmax : nat) (asid : bv 16) :
+      result string (list TLB.Result.t) :=
+    TLB.lookup tid imem mem tlbs.(s1) ifetch upper vpn tmin_ok tmin_unc tmax asid.
+End TLBs.
+Export (hints) TLBs.
+
 
 (** * The thread state *)
 
@@ -1566,7 +1626,7 @@ Module TState.
         (* The TLB structure. This is for caching purposes. The TLB can be
            functionally computed from the regitsers (regs + levs) and memory
            state. [None] is when translation is disabled *)
-        tlb : option TLB.t;
+        tlb : option TLBs.t;
       }.
 
   #[global] Instance eta : Settable _ :=
@@ -1579,7 +1639,7 @@ Module TState.
     guard_or "EL 2 and above unsupported" (bv_unsigned el ≤ 1)%Z;;
     sctlr ← othrow "SCTLR_EL1 is not set" $ reg_lookup SCTLR_EL1 iregs;
     tlb ← (if bv_extract 0 1 sctlr =? 1%bv then
-            TLB.init tid imem iregs |$> Some else mret None);
+            TLBs.init tid imem iregs |$> Some else mret None);
     (* TODO check other system register values?*)
     mret
     ({|
@@ -1607,7 +1667,7 @@ Module TState.
       tlb := tlb;
     |})%nat.
 
-  Definition run_tlb (tlb_upd : stateT TLB.t (result string) ()) (ts : t) :
+  Definition run_tlb (tlb_upd : stateT TLBs.t (result string) ()) (ts : t) :
       result string t :=
     if ts.(tlb) is Some otlb then
       ntlb ← tlb_upd otlb |$> fst;
@@ -1694,14 +1754,14 @@ Module TState.
     let wsreg := WSReg.make sreg val v in
     ts ←
       run_tlb
-        ( match sreg return reg_type sreg → stateT TLB.t (result string) () with
+        ( match sreg return reg_type sreg → stateT TLBs.t (result string) () with
           | TTBR0_EL1 =>
               λ val,
               let asid := bv_extract 48 16 val in
-              TLB.fill_asid_root tid imem mem (asid, val, false) v;;
+              TLBs.fill_asid_root tid imem mem (asid, val, false) v;;
               let ttbr1s := default [] (read_sreg_indirect ts TTBR1_EL1) in
               for (ttbr1, v1) in ttbr1s do
-                TLB.fill_asid_root tid imem mem (asid, ttbr1, true) (v ⊔ v1)
+                TLBs.fill_asid_root tid imem mem (asid, ttbr1, true) (v ⊔ v1)
               end;;
               mret ()
           | TTBR1_EL1 =>
@@ -1711,7 +1771,7 @@ Module TState.
                   read_sreg_indirect ts TTBR0_EL1;
               for (ttbr0, v0) in ttbr0s do
                 let v := v ⊔ v0 in
-                TLB.fill_asid_root tid imem mem (bv_extract 48 16 ttbr0, val, true) v
+                TLBs.fill_asid_root tid imem mem (bv_extract 48 16 ttbr0, val, true) v
               end;;
               mret ()
           | _ => λ _, mret ()
@@ -1805,7 +1865,7 @@ Module TState.
 
   Definition process_event (tid : nat) (imem : memoryMap) (mem : Memory.t)
       (ev : Ev.t) : t → result string t :=
-    run_tlb (TLB.fill_promise tid imem mem ev).
+    run_tlb (TLBs.fill_promise tid imem mem ev).
 
   Definition emit_promise (tid : nat) (imem : memoryMap) (mem : Memory.t)
       (ev : Ev.t) (ts : t) : result string t :=
@@ -1876,7 +1936,7 @@ Module TState.
         mret ();; (* Just to delay the computation if not running *)
         ttbr0 ← othrow "Can't read TTBR0_EL1" $ read_sreg_direct ts TTBR0_EL1;
         let ttbr1 := read_sreg_direct ts TTBR1_EL1 |$> fst in
-        TLB.fill_cse tid imem mem v ttbr0.1 ttbr1) ts;
+        TLBs.fill_cse tid imem mem v ttbr0.1 ttbr1) ts;
     mret ts.
 
   (** Lookup the TLB for [vpn]. Only global entries and non-global entries
@@ -1888,7 +1948,7 @@ Module TState.
       (tmin_ok tmin_unc tmax : nat) :
     result string (list TLB.Result.t) :=
     tlb ← othrow "TLB lookup, but translation disabled by SCTLR_EL1" $ ts.(tlb);
-    from_tlb ← TLB.lookup tid imem mem tlb ifetch upper vpn tmin_ok tmin_unc tmax asid;
+    from_tlb ← TLBs.lookup tid imem mem tlb ifetch upper vpn tmin_ok tmin_unc tmax asid;
     (* Still missing invalid lookups from root, those do not go through the TLB *)
     from_lvl0_inv ←
     ( if decide (tmin_unc ≤ tmax) then
@@ -1913,9 +1973,9 @@ Module TState.
     mret (TLB.Result.merge (from_tlb ++ from_lvl0_inv)).
 
   Definition ets2 (ts : t) : bool :=
-    if ts.(tlb) is Some tlb then bool_decide (2 ≤ tlb.(TLB.ets))%N else false.
+    if ts.(tlb) is Some tlb then bool_decide (2 ≤ tlb.(TLBs.ets))%N else false.
   Definition ets3 (ts : t) : bool :=
-    if ts.(tlb) is Some tlb then bool_decide (3 ≤ tlb.(TLB.ets))%N else false.
+    if ts.(tlb) is Some tlb then bool_decide (3 ≤ tlb.(TLBs.ets))%N else false.
 End TState.
 
 
@@ -2771,8 +2831,8 @@ Section BBM.
     end.
 
   (** Check the TLB for BBM violations, returns true if there is one *)
-  Definition check_tlb (tlb : TLB.t) : result string bool :=
-    let vatlb := tlb.(vatlb) in
+  Definition check_tlb (tlbs : TLBs.t) : result string bool :=
+    let vatlb := tlbs.(TLBs.s1).(TLB.vatlb) in
     let tmax := length mem in
     let ebc := dmap_to_list vatlb in
     let gdesc := global_descendants ebc in
