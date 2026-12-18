@@ -1159,6 +1159,7 @@ Module CandidateExecutions (Arch : Arch) (Inter : InterfaceT Arch)
         co_irreflexive: grel_irreflexive (coherence cd);
         co_contains_overlapping_writes:
         ∀ weid1 weid2 ∈ mem_writes cd,
+          weid1 ≠ weid2 →
           is_overlapping cd weid1 weid2 →
           (weid1, weid2) ∈ coherence cd ∨ (weid2, weid1) ∈ coherence cd
       }.
