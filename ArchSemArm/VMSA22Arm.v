@@ -292,18 +292,30 @@ Section VMSAArm.
     collect_all (λ _ event, has_tlbi_shareability event Shareability_ISH
                             ∨ has_tlbi_shareability event Shareability_OSH) cd.
 
+  (** Track the position and input of each open walk. *)
+  Definition translation_stack (trace : list iEvent) : list (nat * trans_start) :=
+    foldl (λ stack '(i, event),
+      match event with
+      | TranslationStart ts &→ () => (i, ts) :: stack
+      | TranslationEnd _ &→ () => tail stack
+      | _ => stack
+      end) [] (enumerate trace).
+
+  Definition open_translations (eid : EID.t) :=
+    '(instr_trace, _) ← lookup_instruction cd eid.(EID.tid) eid.(EID.iid);
+    Some (translation_stack (take eid.(EID.ieid) instr_trace)).
+
   (* armv9-interface/tlbi.cat#L142 *)
-  (* This relation is supposed to group [T]s with in the same TTW together,
-    which is not definable with the current outcome interface.
-    We define it as [same_instruction_instance] for now which is only correct if one
-    instruction invokes at most one TTW.
-    *)
-  Definition same_translation : grel EID.t := same_instruction_instance cd.
+  Definition same_translation : grel EID.t :=
+    same_key (λ eid _,
+      stack ← open_translations eid;
+      '(i, _) ← last stack;
+      Some (eid.(EID.tid), eid.(EID.iid), i)) cd.
 
   Definition get_translation_start (eid : EID.t) : option trans_start :=
-    '(instr_trace, _) ← lookup_instruction cd eid.(EID.tid) eid.(EID.iid);
-    let trace_before := take eid.(EID.ieid) instr_trace in
-    last $ omap get_trans_start trace_before.
+    stack ← open_translations eid;
+    '(_, ts) ← head stack;
+    Some ts.
 
   Definition get_vmid (eid : EID.t) (event : iEvent) :=
     if event is TlbOp tlbop &→ _
@@ -473,15 +485,12 @@ Section VMSAArm.
 
   Notation T_f := (T_f cd).
 
-  (** Stage 2 is temporarily disabled because the current Arm instantiation in
-      translation start/end doesn't support it *)
-
-  (* Definition is_translate := is_mem_read_kindP is_ttw. *)
-
-  (* translation-common.cat#L13 *)
-  Definition Stage1 := T. (* Temporary HACK: Stage 2 disabled *)
-  (* (* translation-common.cat#L14 *) *)
-  Definition Stage2 : gset EID.t:= ∅. (* Temporary HACK: Stage 2 disabled *)
+  (* translation-common.cat#L13-L14 *)
+  Definition Stage2 : gset EID.t :=
+    filter (λ eid,
+      (TranslationStartInfo_stage <$> get_translation_start eid) =
+      Some TranslationStage_S2) T.
+  Definition Stage1 := T ∖ Stage2.
 
   (* translation-common.cat#L31 *)
   Definition speculative := ctrl ∪ (addr⨾po).
