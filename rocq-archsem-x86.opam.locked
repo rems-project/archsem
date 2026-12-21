@@ -142,7 +142,7 @@ pin-depends: [
 ]
   [
   "rocq-sail-tiny-x86.dev"
-  "git+https://github.com/rems-project/sail-tiny-x86.git#229bd84"
+  "git+https://github.com/rems-project/sail-tiny-x86.git#9d7d128"
 ]
   ["sail.0.20.3" "git+https://github.com/rems-project/sail.git#0f818e4"]
   [

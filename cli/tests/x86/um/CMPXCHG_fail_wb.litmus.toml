@@ -1,0 +1,22 @@
+arch = "x86"
+name = "CMPXCHG_fail_wb"
+symbolic = ["x"]
+
+# Unlocked failing CMPXCHG reads x=0 and writes back 0. That write-back can
+# land after thread 1's store, so x ends up 0 even though it was overwritten.
+
+[thread.0]
+init = { rax = 1, rbx = 2, rcx = "x" }
+code = """
+cmpxchgq %rbx, (%rcx)
+"""
+
+[thread.1]
+init = { rcx = "x" }
+code = """
+movq $1, (%rcx)
+"""
+
+[final]
+expect = "sat"
+assertion = "0:rax = 0 & *x = 0"

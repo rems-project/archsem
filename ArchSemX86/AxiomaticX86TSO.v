@@ -122,7 +122,7 @@ Section Model.
   (** ** Atomic read-modify-write accesses *)
   Notation Wx := (atomic_rmw_writes pe).
   Notation Rx := (atomic_rmw_reads pe).
-  Notation rmw := (atomic_update cd).
+  Notation rmw := (⦗Rx⦘⨾ atomic_update cd⨾ ⦗Wx⦘).
 
 
 

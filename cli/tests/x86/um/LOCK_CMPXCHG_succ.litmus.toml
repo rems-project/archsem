@@ -1,0 +1,15 @@
+arch = "x86"
+name = "LOCK_CMPXCHG_succ"
+symbolic = ["x"]
+
+# Control: succeeding locked CMPXCHG: rax=0 and [x]=0, so [x] := 2.
+
+[thread.0]
+init = { rax = 0, rbx = 2, rcx = "x" }
+code = """
+lock cmpxchgq %rbx, (%rcx)
+"""
+
+[final]
+expect = "sat"
+assertion = "0:rax = 0 & *x = 2"
