@@ -72,7 +72,7 @@ Section Model.
   (** ** Thread relations *)
   Notation pe := (pre_exec cd).
   Notation int := (same_thread pe).
-  Notation si := (same_instruction_instance cd).
+  Notation si := (same_access cd).
   Notation full_instruction_order := (full_instruction_order pe).
 
   (** ** Registers *)
@@ -97,8 +97,11 @@ Section Model.
   Definition fri := fr ∩ int.
   Definition fre := fr ∖ fri.
 
+  (** ** Barriers *)
+  Notation MFENCE := (mfence cd).
+
   (** ** Program-order *)
-  Notation po := (instruction_order pe).
+  Notation po := (⦗M ∪ MFENCE⦘⨾ full_instruction_order⨾ ⦗M ∪ MFENCE⦘).
   Definition po_loc := po ∩ overlapping cd.
 
 
@@ -115,8 +118,6 @@ Section Model.
 
 
   (** X86-specific definitions *)
-
-  Notation MFENCE := (mfence cd).
 
   (** ** Atomic read-modify-write accesses *)
   Notation Wx := (atomic_rmw_writes pe).
