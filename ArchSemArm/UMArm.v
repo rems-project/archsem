@@ -230,10 +230,12 @@ Require Import ASCommon.CResult.
 
 (** The user mode Arm axiomatic model, mixed-size or not *)
 Definition axmodel ms regs_whitelist : Ax.t ms ∅ :=
-    λ _ cd, if decide (consistent cd) then
-              if decide (not_UB regs_whitelist cd) then Ok Ax.Allowed
-              else Error ""
-            else Ok Ax.Rejected.
+  λ _ cd,
+    if decide (AxArmNames.reg_internal cd) then
+      if decide (not_UB regs_whitelist cd) then
+        if decide (consistent cd) then Ok Ax.Allowed else Ok Ax.Rejected
+      else Error "Undefined behaviour"
+    else Ok Ax.Rejected.
 
 (** The user mode Arm architecture model, mixed or not based on [ms] *)
 Definition archmodel ms regs_whitelist isem : archModel.nc ∅ :=
