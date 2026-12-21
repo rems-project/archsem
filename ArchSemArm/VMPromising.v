@@ -957,27 +957,22 @@ Module TLB.
     (** *** TLB filling for an event *)
     (** TLB filling at a specific time. All function assume that the TLB is
         filled until exactly just before [time]. This means:
-        - No events at [time] or after is recorded
-        - If an entry is already loaded and the current event at [time] doesn't
-          affect it, then it is not explored further *)
+        - No events at [time] or after is recorded *)
     Section TLBFillTime.
       Context (time : nat).
 
-      (** Ensure an entry is in TLB at [time], returns true if it was just
-      loaded or re-loaded at [time] *)
-      Definition fill_entry (entry : FE.t) : tlb_mon bool :=
+      (** Ensure an entry is in TLB at [time]. *)
+      Definition fill_entry (entry : FE.t) : tlb_mon () :=
         events ← mget ((.!! entry) ∘ vatlb);
         if events is Some l then
-          if l is (Entry.Load, _) :: _ then mret false
+          if l is (Entry.Load, _) :: _ then mret ()
           else
-            msetv ((.!! entry) ∘ vatlb) (Some ((Entry.Load, time) :: l));;
-            mret true
+            msetv ((.!! entry) ∘ vatlb) (Some ((Entry.Load, time) :: l))
         else
           msetv ((.!! entry) ∘ vatlb) (Some [(Entry.Load, time)]);;
-          ( if decide (FE.is_table entry) then
-              mset next_table_cache (alter_default (entry::.) (FE.next_table entry))
-            else mret ());;
-          mret true.
+          if decide (FE.is_table entry) then
+            mset next_table_cache (alter_default (entry::.) (FE.next_table entry))
+          else mret ().
 
       (** Return a list of newly reachable level 0 entries (and add them) from a
           list of register contexts (asid, root, upper) *)
@@ -991,8 +986,8 @@ Module TLB.
             if Memory.read_word pte_addr imem mem time is Ok memval then
               if decide (is_table 0%fin memval) then
                 let entry := FE.make0 upper idx asid val_ttbr memval in
-                loaded ← fill_entry entry;
-                if loaded : bool then mret [entry] else mret []
+                fill_entry entry;;
+                mret [entry]
               else mret []
             else
               (* Error for required entries missing are checked by requiring at
@@ -1014,11 +1009,9 @@ Module TLB.
           if Memory.read_word pte_addr imem mem time is Ok memval then
             if decide (is_tlb_fillable clvl memval) then
               next_entry ← mlift $ FE.append entry idx memval;
-              loaded ← fill_entry next_entry;
-              if loaded : bool then
-                if decide (is_table clvl memval)
-                then mret [next_entry]
-                else mret []
+              fill_entry next_entry;;
+              if decide (is_table clvl memval)
+              then mret [next_entry]
               else mret []
             else mret []
           else
