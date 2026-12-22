@@ -172,3 +172,4 @@ Module AxRiscVNames.
   #[export] Instance reg_coherence_dec : Decision reg_coherence := ltac:(decide_record).
   End RiscVNames.
 End AxRiscVNames.
+Export (hints) AxRiscVNames.

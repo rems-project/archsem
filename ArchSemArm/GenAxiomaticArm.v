@@ -292,3 +292,4 @@ Module AxArmNames.
 
   End ArmNames.
 End AxArmNames.
+Export (hints) AxArmNames.

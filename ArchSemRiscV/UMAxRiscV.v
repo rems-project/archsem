@@ -197,10 +197,12 @@ Require Import ASCommon.CResult.
 
 (** The User RISC-V axiomatic model *)
 Definition axmodel regs_whitelist : Ax.t Candidate.NMS ∅ :=
-  λ _ cd, if decide (consistent cd) then
-            if decide (not_UB regs_whitelist cd) then Ok Ax.Allowed
-            else Error ""
-          else Ok Ax.Rejected.
+  λ _ cd,
+    if decide (AxRiscVNames.reg_coherence cd) then
+      if decide (not_UB regs_whitelist cd) then
+        if decide (consistent cd) then Ok Ax.Allowed else Ok Ax.Rejected
+      else Error "Undefined behaviour"
+    else Ok Ax.Rejected.
 
 (** The User RISC-V architecture model *)
 Definition archmodel regs_whitelist isem : archModel.nc ∅ :=
