@@ -587,11 +587,19 @@ Definition output_prefix (lvl : Level) (pte : bv 64) : prefix lvl :=
     of the next table *)
 Definition next_table (pte : bv 64) : pn := bv_extract 12 36 pte.
 
-(** Stage-2 leaf permission helper: S2AP[0] (bit 6) = read. *)
+(** Stage-2 leaf permission helpers: S2AP[0] (bit 6) = read, S2AP[1] (bit 7) = write. *)
 Definition s2_allow_read (e : bv 64) : Prop :=
   (bv_extract 6 1 e) = 1%bv.
 Instance Decision_s2_allow_read (e : bv 64) : Decision (s2_allow_read e).
 Proof. unfold_decide. Defined.
+
+Definition s2_allow_write (e : bv 64) : Prop :=
+  (bv_extract 7 1 e) = 1%bv.
+Instance Decision_s2_allow_write (e : bv 64) : Decision (s2_allow_write e).
+Proof. unfold_decide. Defined.
+
+(** Stage-2 MemAttr field (bits 5:2) from a block/page descriptor. *)
+Definition s2_mem_attr (e : bv 64) : bv 4 := bv_extract 2 4 e.
 
 (** Stage-1 descriptor permission check matching sail-tiny-arm's [check_permission]
     for [Regime_EL10]. *)
@@ -3658,6 +3666,23 @@ End RunOutcome.
 
 
 Module BBM.
+  Inductive violation :=
+  | BBM_None
+  | BBM_S1
+  | BBM_S2.
+
+  #[global] Instance violation_eq_dec : EqDecision violation.
+  Proof. solve_decision. Defined.
+
+  Definition violation_msg (tlbs : TLBs.t) (v : violation) : list string :=
+    match v with
+    | BBM_None => []
+    | BBM_S1 =>
+        if tlbs.(TLBs.s2) is Some _ then ["Stage 1 BBM violation detected"]
+        else ["BBM violation detected"]
+    | BBM_S2 => ["Stage 2 BBM violation detected"]
+    end.
+
 Section BBM.
   Import TLB.
   Context (imem : memoryMap) (mem : Memory.t) (relevant_addrs : list address).
@@ -3729,36 +3754,35 @@ Section BBM.
     : bool :=
     if time_intervals tmax evs1 evs2 is [] then false else true.
 
-  (** Computes whether two entries in the same context where in conflict before
-      [tmax] included *)
-  Definition is_bbm_violation (tmax : nat)
-    (ctxt : Ctxt.t) (e1 e2 : S1TLB.Entry.t)
-    (evs1 evs2 : Entry.events) : result string bool :=
-    let lvl := Ctxt.lvl ctxt in
-    let pte1 := S1TLB.Entry.pte e1 in
-    let pte2 := S1TLB.Entry.pte e2 in
-    if decide $ is_final lvl pte1 then
-      if decide $ is_final lvl pte2 then
-        if negb (attr_idx pte1 =? attr_idx pte2) then
-          mret (time_overlaps tmax evs1 evs2)
-        else if negb (shareability pte1 =? shareability pte2) then
-          mret (time_overlaps tmax evs1 evs2)
-        else if negb (is_contiguous pte1 =? is_contiguous pte2) then
+  (** Checks whether memory contents of two output prefixes differ in any of
+      the given time intervals. *)
+  Definition mem_contents_diff_in (intervals : list (nat * nat)) (lvl : Level)
+      (oa1 oa2 : prefix lvl) : result string bool :=
+    for (tmin, tmax') in intervals do
+      mem_contents_eq_btw tmin tmax' lvl oa1 oa2
+    end |$> List.forallb id |$> negb.
+
+  (** Shared same-level BBM conflict checker parameterized by memory-attribute
+      comparison and the action when two overlapping final descriptors map to
+      different output prefixes. *)
+  Definition is_leaf_bbm_violation (tmax : nat) (lvl : Level)
+      (pte1 pte2 : bv 64) (evs1 evs2 : Entry.events)
+      (attrs_eq : bv 64 → bv 64 → bool)
+      (on_oa_diff : list (nat * nat) → prefix lvl → prefix lvl → result string bool) :
+      result string bool :=
+    if decide (is_final lvl pte1) then
+      if decide (is_final lvl pte2) then
+        if negb (attrs_eq pte1 pte2 &&
+                 (shareability pte1 =? shareability pte2) &&
+                 (is_contiguous pte1 =? is_contiguous pte2)) then
           mret (time_overlaps tmax evs1 evs2)
         else
-        let oa1 := output_prefix lvl pte1 in
-        let oa2 := output_prefix lvl pte2 in
-        if decide (oa1 ≠ oa2) then
-          let intervals := time_intervals tmax evs1 evs2 in
-          if intervals is [] then mret false
-          else
-            if decide $ allow_write lvl pte1 then mret true
-            else if decide $ allow_write lvl pte2 then mret true
-            else
-            for (tmin, tmax) in intervals do
-              mem_contents_eq_btw tmin tmax lvl oa1 oa2
-            end |$> List.forallb id |$> negb
-        else mret false
+          let oa1 := output_prefix lvl pte1 in
+          let oa2 := output_prefix lvl pte2 in
+          if decide (oa1 ≠ oa2) then
+            let intervals := time_intervals tmax evs1 evs2 in
+            if intervals is [] then mret false else on_oa_diff intervals oa1 oa2
+          else mret false
       else mret (time_overlaps tmax evs1 evs2)
     else mret (bool_decide (is_final lvl pte2) && time_overlaps tmax evs1 evs2).
 
@@ -3768,25 +3792,6 @@ Section BBM.
       Ctxt.t :=
     let va := prefix_to_va (Ctxt.lvl ctxt) (Ctxt.upper ctxt) (Ctxt.va ctxt) in
     Ctxt.make lvl (Ctxt.upper ctxt) (va_prefix lvl va) asid.
-
-  (** For each global context, the event histories of all global entries in
-      strictly later level contexts below it. A context has a bucket
-      even if it doesn't have any entries itself. *)
-  Definition gdesc := gmap Ctxt.t (list Entry.events).
-  #[local] Typeclasses Transparent gdesc.
-
-  Definition global_descendants (entries : S1TLB.Map) : gdesc :=
-    map_fold (λ key bucket (gd : gdesc),
-        let ctxt := S1TLB.Key.to_ctxt key in
-        if Ctxt.asid ctxt is Some _ then gd else
-        let histories := map (λ '(_, slot), slot.(S1TLB.Slot.events)) bucket in
-        foldl (λ (gd : gdesc) (plvl : Level),
-            if decide (plvl < Ctxt.lvl ctxt) then
-              partial_alter (λ x, Some (histories ++ default [] x))
-                (ctxt_parent ctxt plvl None) gd
-            else gd)
-          gd (enum Level))
-      ∅ entries.
 
   (** Check that [f] holds for all pairs of elements of [l] *)
   Fixpoint for_all_pairs {A} (f : A → A → result string bool) (l : list A)
@@ -3798,66 +3803,259 @@ Section BBM.
         if (b : bool) then for_all_pairs f tl else mret false
     end.
 
-  (** Check a Stage-1-only TLB for BBM violations, returns true if there is one *)
+  (** Parametric BBM map checker unifying Stage-1 ([S1TLB.t]) and
+      Stage-2 ([VATLB.t]) checking: same-context pair conflicts, cross-level
+      parent block conflicts, and global ancestor/descendant conflicts. *)
+  Section CheckMap.
+    Context {K : Type} `{Countable K} {E : K → Type}.
+    Context (to_ctxt : K → Ctxt.t) (with_ctxt : K → Ctxt.t → K).
+    Context (has_global : bool).
+    Context (buckets : list { k : K & list (E k * Entry.events) }).
+    Context (get_bucket : ∀ k : K, list (E k * Entry.events)).
+    Context (entry_pte : ∀ k : K, E k → bv 64).
+    Context (is_pair_viol : ∀ k : K, E k → E k → Entry.events → Entry.events →
+                              result string bool).
+
+    Definition key_parent (k : K) (plvl : Level) (asid : option (bv 16)) : K :=
+      with_ctxt k (ctxt_parent (to_ctxt k) plvl asid).
+
+    (** For each global key, the event histories of all global entries in
+        strictly deeper levels below it. *)
+    Definition global_descendants_map : gmap K (list Entry.events) :=
+      if negb has_global then ∅ else
+      foldl (λ (gd : gmap K (list Entry.events)) '(existT k entries),
+          let ctxt := to_ctxt k in
+          if Ctxt.asid ctxt is Some _ then gd else
+          let gevs := map snd entries in
+          foldl (λ gd (plvl : Level),
+              if decide (plvl < Ctxt.lvl ctxt) then
+                partial_alter (λ x, Some (gevs ++ default [] x))
+                  (key_parent k plvl None) gd
+              else gd)
+            gd (enum Level))
+        ∅ buckets.
+
+    Definition check_map : result string bool :=
+      let tmax := length mem in
+      let gd := global_descendants_map in
+      for existT k entries in buckets do
+        if entries is [] then mret false else
+        let ctxt := to_ctxt k in
+        let lvl := Ctxt.lvl ctxt in
+        let asid := Ctxt.asid ctxt in
+        no_pair ←@{result string}
+          for_all_pairs
+            (λ '(e1, evs1) '(e2, evs2), is_pair_viol k e1 e2 evs1 evs2 |$> negb)
+            entries;
+        let cross :=
+          bool_decide (∃ '(e, evs) ∈ entries,
+            (has_global = true ∧ is_Some asid ∧
+              ∃ glvl : Level, glvl ≤ lvl ∧
+                ∃ '(ge, gevs) ∈ get_bucket (key_parent k glvl None),
+                  time_overlaps tmax evs gevs = true) ∨
+            (is_final lvl (entry_pte k e) ∧
+              ((∃ plvl : Level, plvl < lvl ∧
+                  ∃ '(pe, pevs) ∈ get_bucket (key_parent k plvl asid),
+                    is_final plvl (entry_pte _ pe) ∧
+                    time_overlaps tmax evs pevs = true) ∨
+               (has_global = true ∧ is_Some asid ∧
+                ∃ gevs ∈ gd !!! key_parent k lvl None,
+                  time_overlaps tmax evs gevs = true)))) in
+        mret (negb no_pair || cross)
+      end |$> List.existsb id.
+  End CheckMap.
+
+  (** Check the independent Stage-2 TLB, each [sub_s2] and the intermediate
+      Stage-2 walks in [S1TLB.Entry.steps] separately. *)
+  Definition check_s2_vatlb (vatlb : VATLB.t) : result string bool :=
+    let tmax := length mem in
+    check_map
+      (K := Ctxt.t) (E := λ ctxt, Entry.t (Ctxt.lvl ctxt))
+      id (λ _ c, c) false
+      (dmap_to_list vatlb)
+      (λ c, VATLB.get c vatlb)
+      (λ _ e, Entry.pte e)
+      (λ ctxt e1 e2 evs1 evs2,
+        let lvl := Ctxt.lvl ctxt in
+        let pte1 := Entry.pte e1 in
+        let pte2 := Entry.pte e2 in
+        is_leaf_bbm_violation tmax lvl pte1 pte2 evs1 evs2
+          (λ p1 p2, s2_mem_attr p1 =? s2_mem_attr p2)
+          (λ intervals oa1 oa2,
+            if decide (s2_allow_write pte1 ∨ s2_allow_write pte2) then mret true
+            else mem_contents_diff_in intervals lvl oa1 oa2)).
+
+  (** ** Two-stage BBM helpers *)
+
+  Definition vatlb_leaves (vatlb : VATLB.t) : list (FE.t * Entry.events) :=
+    dmap_fold (λ '(existT ctxt entries) acc,
+        foldl (λ acc '(entry, evs),
+            let fe : FE.t := existT ctxt entry in
+            if decide (FE.is_leaf fe) then (fe, evs) :: acc else acc)
+          acc entries)
+      [] vatlb.
+
+  Definition max_level (l1 l2 : Level) : Level :=
+    if decide (l1 ≤ l2) then l2 else l1.
+
+  (** Number of 4KB pages covered by a single entry at [lvl]. *)
+  Definition pages_at_level (lvl : Level) : N :=
+    N.pow 512 (3 - N.of_nat lvl).
+
+  (** Match two Stage-2 leaves [(fe2_1, fe2_2)] under overlapping Stage-1
+      leaves mapping to [oa1] and [oa2] at [lvl], returning the comparison
+      level and aligned output PA prefixes if their sub-page offsets overlap. *)
+  Definition s1_ro_match_s2_pair (lvl : Level) (oa1 oa2 : prefix lvl)
+      (fe2_1 fe2_2 : FE.t) : option { cmp_lvl : Level & (prefix cmp_lvl * prefix cmp_lvl)%type } :=
+    let l1 := FE.lvl fe2_1 in
+    let l2 := FE.lvl fe2_2 in
+    let f1 : bv 48 := prefix_offset (FE.va fe2_1) (zero_offset l1) in
+    let f2 : bv 48 := prefix_offset (FE.va fe2_2) (zero_offset l2) in
+    let off1 : offset lvl := bv_extract 0 (offset_bits lvl) f1 in
+    let off2 : offset lvl := bv_extract 0 (offset_bits lvl) f2 in
+    let '(matched, ipa1, ipa2) :=
+      if decide (l1 ≤ l2) then
+        let ipa1 := prefix_offset oa1 off2 in
+        let ipa2 := prefix_offset oa2 off2 in
+        (bv_extract (offset_bits l1) (prefix_bits l1) ipa1 =? FE.va fe2_1, ipa1, ipa2)
+      else
+        let ipa1 := prefix_offset oa1 off1 in
+        let ipa2 := prefix_offset oa2 off1 in
+        (bv_extract (offset_bits l2) (prefix_bits l2) ipa2 =? FE.va fe2_2, ipa1, ipa2) in
+    if negb matched then None else
+    let cmp_lvl := max_level lvl (max_level l1 l2) in
+    let pa1 := pa_prefix (leaf_output_addr l1 (FE.pte fe2_1) ipa1) cmp_lvl in
+    let pa2 := pa_prefix (leaf_output_addr l2 (FE.pte fe2_2) ipa2) cmp_lvl in
+    Some (existT cmp_lvl (pa1, pa2)).
+
+  (** Check that every leaf in [ls1] active during [other_evs] is fully covered
+      by matching overlapping leaves in [ls2]. *)
+  Definition s1_ro_all_covered (tmax : nat) (lvl : Level)
+      (oa1 oa2 : prefix lvl) (other_evs : Entry.events)
+      (ls1 ls2 : list (FE.t * Entry.events)) : bool :=
+    forallb (λ '(fe1, evs1),
+      if time_intervals tmax evs1 other_evs is [] then true else
+      let matched_ctxts :=
+        omap (λ '(fe2, evs2),
+          if time_intervals tmax evs1 evs2 is [] then None
+          else if s1_ro_match_s2_pair lvl oa1 oa2 fe1 fe2 is Some _
+               then Some (FE.ctxt fe2)
+               else None) ls2 |> remove_dups in
+      let eff1 := max_level lvl (FE.lvl fe1) in
+      let covered :=
+        foldr (λ c acc, (pages_at_level (max_level lvl (Ctxt.lvl c)) + acc)%N)
+          0%N matched_ctxts in
+      bool_decide (pages_at_level eff1 ≤ covered)%N) ls1.
+
+  (** Compare physical memory contents for two overlapping read-only Stage-1
+      final leaves mapping to different IPAs [oa1] and [oa2] at level [lvl],
+      resolving IPA -> PA via their respective [sub_s2] tail caches.
+      Per Arm ARM D8.14.1, exempting an OA change requires both mappings to
+      resolve to read-only physical memory with identical contents: if either
+      side has no Stage-2 leaf (including when both are unmapped) or leaves any
+      mapped sub-page uncovered on the other side, flag a Stage-1 BBM
+      violation. *)
+  Definition s1_ro_mem_contents_diff (tmax : nat) (lvl : Level)
+      (oa1 oa2 : prefix lvl) (evs1 evs2 : Entry.events)
+      (sub1 sub2 : VATLB.t) : result string bool :=
+    let leaves1 := vatlb_leaves sub1 in
+    let leaves2 := vatlb_leaves sub2 in
+    if is_emptyb leaves1 || is_emptyb leaves2 then mret true else
+    if negb (s1_ro_all_covered tmax lvl oa1 oa2 evs2 leaves1 leaves2 &&
+             s1_ro_all_covered tmax lvl oa2 oa1 evs1 leaves2 leaves1) then
+      mret true
+    else
+      for (fe2_1, evs2_1) in leaves1 do
+        for (fe2_2, evs2_2) in leaves2 do
+          let tail_ivs := time_intervals tmax evs2_1 evs2_2 in
+          if tail_ivs is [] then mret false else
+          if s1_ro_match_s2_pair lvl oa1 oa2 fe2_1 fe2_2
+             is Some (existT cmp_lvl (pa1, pa2)) then
+            if decide (pa1 = pa2) then mret false
+            else mem_contents_diff_in tail_ivs cmp_lvl pa1 pa2
+          else mret false
+        end |$> List.existsb id
+      end |$> List.existsb id.
+
+  (** Check Stage-1 conflicts in the same VMID namespace. The outputs of
+      read-only leaves are physical addresses for direct walks. For VMID-tagged
+      entries, resolve each IPA through its own [sub_s2] before comparing. *)
   Definition check_s1_tlb (s1 : S1TLB.t) : result string bool :=
     let tmax := length mem in
-    let gdesc := global_descendants s1.(S1TLB.entries) in
-    let histories (entries : list (S1TLB.Entry.t * S1TLB.Slot.t)) :=
-      map (λ '(e, slot), (e, slot.(S1TLB.Slot.events))) entries in
-    let bucket ctxt := histories (S1TLB.get (S1TLB.Key.of_ctxt None ctxt) s1) in
-    for (key, es) in map_to_list s1.(S1TLB.entries) do
-      let ctxt := S1TLB.Key.to_ctxt key in
-      let entries := histories es in
-      let lvl := Ctxt.lvl ctxt in
-      let asid := Ctxt.asid ctxt in
-      if entries is [] then mret false else
-      (* All pairs of entries in the same context *)
-      no_pair_violation ←@{result string}
-        for_all_pairs (λ '(e1, evs1) '(e2, evs2),
-            is_bbm_violation tmax ctxt e1 e2 evs1 evs2 |$> negb)
-          entries;
-      (* Block entries in parent contexts, active at the same time as [evs] *)
-      let parent_block (evs : Entry.events) : Prop :=
-        ∃ plvl : Level, plvl < lvl ∧
-          ∃ '(pe, pevs) ∈ bucket (ctxt_parent ctxt plvl asid),
-            is_final plvl (S1TLB.Entry.pte pe) ∧ time_overlaps tmax evs pevs = true in
-      (* Any entry in the corresponding global context and its parents, active
-         at the same time as [evs] *)
-      let global_conflict (evs : Entry.events) : Prop :=
-        is_Some asid ∧
-        ∃ glvl: Level, glvl ≤ lvl ∧
-          ∃ '(ge, gevs) ∈ bucket (ctxt_parent ctxt glvl None),
-            time_overlaps tmax evs gevs = true in
-      (* Any global entry in a later level context below this one, active at
-         the same time as [evs] *)
-      let global_child_conflict (evs : Entry.events) : Prop :=
-        is_Some asid ∧
-        ∃ gevs ∈ gdesc !!! ctxt_parent ctxt lvl None,
-          time_overlaps tmax evs gevs = true in
-      (* For both table and final entries, check for a global entry at the same
-         level or any ancestor level. Run the other two checks only for final entries. *)
-      let cross_ctxt_conflict :=
-        bool_decide (∃ '(e, evs) ∈ entries,
-            global_conflict evs ∨
-            (is_final lvl (S1TLB.Entry.pte e) ∧
-             (parent_block evs ∨ global_child_conflict evs))) in
-      mret (negb no_pair_violation || cross_ctxt_conflict)
-    end |$> List.existsb id.
+    let to_bucket (es : list (S1TLB.Entry.t * S1TLB.Slot.t)) :=
+      map (λ '(e, slot), ((e, slot.(S1TLB.Slot.sub_s2)), slot.(S1TLB.Slot.events))) es in
+    let buckets :=
+      map (λ '(k, es), existT k (to_bucket es)) (map_to_list s1.(S1TLB.entries)) in
+    check_map
+      (K := S1TLB.Key.t) (E := λ _, (S1TLB.Entry.t * VATLB.t)%type)
+      S1TLB.Key.to_ctxt (λ k c, S1TLB.Key.of_ctxt (S1TLB.Key.vmid k) c) true
+      buckets
+      (λ k, to_bucket (S1TLB.get k s1))
+      (λ _ '(e, _), S1TLB.Entry.pte e)
+      (λ k '(e1, sub1) '(e2, sub2) evs1 evs2,
+        let lvl := S1TLB.Key.lvl k in
+        let pte1 := S1TLB.Entry.pte e1 in
+        let pte2 := S1TLB.Entry.pte e2 in
+        is_leaf_bbm_violation tmax lvl pte1 pte2 evs1 evs2
+          (λ p1 p2, attr_idx p1 =? attr_idx p2)
+          (λ intervals oa1 oa2,
+            if decide (allow_write lvl pte1 ∨ allow_write lvl pte2) then mret true
+            else if S1TLB.Key.vmid k is Some _ then
+              s1_ro_mem_contents_diff tmax lvl oa1 oa2 evs1 evs2 sub1 sub2
+            else mem_contents_diff_in intervals lvl oa1 oa2)).
 
-  (** Check the TLB container for BBM violations. Stage-2 and two-stage BBM
-      checking is added in the next commit. *)
-  Definition check_tlb (tlbs : TLBs.t) : result string bool :=
-    if tlbs.(TLBs.s2) is Some _ then mret false else
-    if tlbs.(TLBs.s1) is Some s1 then check_s1_tlb s1 else mret false.
+  (** Collect intermediate Stage-2 walks embedded in [S1TLB.Entry.steps] of
+      [s1] without merging the independent main [s2] TLB. *)
+  Definition collect_s1_steps_s2 (s1 : S1TLB.t) : VATLB.t :=
+    let ins (fe2 : FE.t) (evs : Entry.events) (acc : VATLB.t) : VATLB.t :=
+      if evs is [] then acc else
+      let item := (FE.entry fe2, evs) in
+      VATLB.alter_entries (FE.ctxt fe2)
+        (λ l, if bool_decide (item ∈ l) then l else item :: l) acc in
+    map_fold (λ _ entries acc,
+        foldl (λ acc '(e1, slot),
+            foldl (λ acc '(walk, _),
+                if walk is Some fe2 then ins fe2 slot.(S1TLB.Slot.events) acc else acc)
+              acc e1.(S1TLB.Entry.steps))
+          acc entries)
+      VATLB.init s1.(S1TLB.entries).
+
+  (** Check Stage-2 entries cached inside [s1] (each root entry's
+      [sub_s2] tail map and intermediate Stage-2 walks in [steps]) using the
+      same [check_s2_vatlb] checker. Does not merge main [s2]. *)
+  Definition check_s2_in_s1 (s1 : S1TLB.t) : result string bool :=
+    let slots :=
+      List.concat (map (λ '(_, es), map snd es) (map_to_list s1.(S1TLB.entries))) in
+    sub_viol ←
+      (for slot in slots do
+        check_s2_vatlb slot.(S1TLB.Slot.sub_s2)
+       end |$> List.existsb id);
+    if (sub_viol : bool) then mret true
+    else check_s2_vatlb (collect_s1_steps_s2 s1).
+
+  (** An independent Stage-2 conflict takes precedence over a cached Stage-2
+      walk conflict, and either takes precedence over a Stage-1 conflict. *)
+  Definition check_tlb (tlbs : TLBs.t) : result string violation :=
+    s2_viol ←
+      if tlbs.(TLBs.s2) is Some s2 then
+        main ← check_s2_vatlb s2.(vatlb);
+        if (main : bool) then mret true else
+        if tlbs.(TLBs.s1) is Some s1 then check_s2_in_s1 s1 else mret false
+      else mret false;
+    if (s2_viol : bool) then mret BBM_S2 else
+    if tlbs.(TLBs.s1) is Some s1 then
+      s1_viol ← check_s1_tlb s1;
+      mret (if (s1_viol : bool) then BBM_S1 else BBM_None)
+    else mret BBM_None.
 
 End BBM.
 
 (** Check if there was a BBM violation during execution *)
 Definition check (imem : memoryMap) (mem : Memory.t) (ts : TState.t)
-   : result string bool :=
+   : result string violation :=
   if TState.has_s1 ts || TState.has_s2 ts then
     check_tlb imem mem (elements (dom imem)) ts.(TState.tlb)
-  else mret false.
+  else mret BBM_None.
 
 End BBM.
 
@@ -3897,8 +4095,7 @@ Definition VMPromising (bbm : bool) : Promising.Model :=
     check_valid_end := λ _ imem ts mem,
       if bbm then
         match BBM.check imem mem ts with
-        | Ok true => ["BBM violation detected"]
-        | Ok false => []
+        | Ok viol => BBM.violation_msg ts.(TState.tlb) viol
         | Error err => [err]
         end
       else [];
