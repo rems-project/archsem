@@ -1,0 +1,8 @@
+Test LOCK_CMPXCHG_fail Allowed
+States 1
+0:rax=0; [x]=0; 
+Ok
+Witnesses
+Positive: 1 Negative: 0
+Condition LOCK_CMPXCHG_fail exists (0:rax=0 /\ [x]=0)
+Observation LOCK_CMPXCHG_fail Always 1 0

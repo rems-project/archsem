@@ -1,0 +1,15 @@
+arch = "x86"
+name = "LOCK_CMPXCHG_fail"
+symbolic = ["x"]
+
+# Failing locked CMPXCHG: rax=1 but [x]=0, so rax := 0 and [x] is written back.
+
+[thread.0]
+init = { rax = 1, rbx = 2, rcx = "x" }
+code = """
+lock cmpxchgq %rbx, (%rcx)
+"""
+
+[final]
+expect = "sat"
+assertion = "0:rax = 0 & *x = 0"
