@@ -98,6 +98,7 @@ Module EORMMUOFF.
     |> reg_insert R1 0x11
     |> reg_insert R2 0x101
     |> reg_insert SCTLR_EL1 0x0
+    |> reg_insert HCR_EL2 0x0
     |> reg_insert CurrentEL 0x1.
 
   Definition init_mem : memoryMap :=
@@ -161,6 +162,7 @@ Module EOR.
     |> reg_insert R1 0x11
     |> reg_insert R2 0x101
     |> reg_insert SCTLR_EL1 0x1
+    |> reg_insert HCR_EL2 0x0
     |> reg_insert TCR_EL1 0x0
     |> reg_insert TTBR0_EL1 0x80000
     |> reg_insert ID_AA64MMFR1_EL1 0x0
@@ -219,6 +221,7 @@ Module LDR.
     |> reg_insert R0 0x8000001000
     |> reg_insert R1 0x0
     |> reg_insert SCTLR_EL1 0x1
+    |> reg_insert HCR_EL2 0x0
     |> reg_insert TCR_EL1 0x0
     |> reg_insert TTBR0_EL1 0x80000
     |> reg_insert ID_AA64MMFR1_EL1 0x0
@@ -278,6 +281,7 @@ Module STRLDR.
     |> reg_insert R1 0x100
     |> reg_insert R2 0x2a
     |> reg_insert SCTLR_EL1 0x1
+    |> reg_insert HCR_EL2 0x0
     |> reg_insert TCR_EL1 0x0
     |> reg_insert TTBR0_EL1 0x80000
     |> reg_insert ID_AA64MMFR1_EL1 0x0
@@ -345,6 +349,7 @@ Module LDRPT.
     |> reg_insert R3 0x2403          (* New descriptor: VA -> PA 0x2000 *)
     |> reg_insert R4 0x8000001000    (* VA to load from (second load) *)
     |> reg_insert SCTLR_EL1 0x1
+    |> reg_insert HCR_EL2 0x0
     |> reg_insert TCR_EL1 0x0
     |> reg_insert TTBR0_EL1 0x80000
     |> reg_insert ID_AA64MMFR1_EL1 0x0
@@ -433,6 +438,7 @@ Module MP.
     |> reg_insert R2 0x2a
     |> reg_insert R5 0x1
     |> reg_insert SCTLR_EL1 0x1
+    |> reg_insert HCR_EL2 0x0
     |> reg_insert TCR_EL1 0x0
     |> reg_insert TTBR0_EL1 0x80000
     |> reg_insert ID_AA64MMFR1_EL1 0x0
@@ -448,6 +454,7 @@ Module MP.
     |> reg_insert R2 0x0
     |> reg_insert R5 0x0
     |> reg_insert SCTLR_EL1 0x1
+    |> reg_insert HCR_EL2 0x0
     |> reg_insert TCR_EL1 0x0
     |> reg_insert TTBR0_EL1 0x80000
     |> reg_insert ID_AA64MMFR1_EL1 0x0
@@ -522,6 +529,7 @@ Module MPDMBS.
     |> reg_insert R2 0x2a
     |> reg_insert R5 0x1
     |> reg_insert SCTLR_EL1 0x1
+    |> reg_insert HCR_EL2 0x0
     |> reg_insert TCR_EL1 0x0
     |> reg_insert TTBR0_EL1 0x80000
     |> reg_insert ID_AA64MMFR1_EL1 0x0
@@ -537,6 +545,7 @@ Module MPDMBS.
     |> reg_insert R2 0x0
     |> reg_insert R5 0x0
     |> reg_insert SCTLR_EL1 0x1
+    |> reg_insert HCR_EL2 0x0
     |> reg_insert TCR_EL1 0x0
     |> reg_insert TTBR0_EL1 0x80000
     |> reg_insert ID_AA64MMFR1_EL1 0x0
@@ -613,6 +622,7 @@ Module BBMSuccess.
     |> reg_insert R7 0x8000001        (* TLBI VA operand: page 0x8000001000 *)
     |> reg_insert R8 0x0              (* Base offset for page table writes *)
     |> reg_insert SCTLR_EL1 0x1
+    |> reg_insert HCR_EL2 0x0
     |> reg_insert TCR_EL1 0x0
     |> reg_insert TTBR0_EL1 0x80000
     |> reg_insert ESR_EL1 0x0
@@ -691,6 +701,7 @@ Module MSR.
     |> reg_insert R1 0x1234000
     |> reg_insert R2 0x0
     |> reg_insert SCTLR_EL1 0x0
+    |> reg_insert HCR_EL2 0x0
     |> reg_insert TTBR0_EL1 0x0
     |> reg_insert CurrentEL 0x1.
 

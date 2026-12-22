@@ -11,6 +11,7 @@ R3 = 0x1000
 R4 = 0x200
 R5 = 0x1
 SCTLR_EL1 = 0x0
+HCR_EL2 = 0
 CurrentEL = 0b00
 
 [[memory]]
@@ -33,6 +34,7 @@ R3 = 0x1000
 R4 = 0x200
 R5 = 0x0
 SCTLR_EL1 = 0x0
+HCR_EL2 = 0
 CurrentEL = 0b00
 
 [[memory]]

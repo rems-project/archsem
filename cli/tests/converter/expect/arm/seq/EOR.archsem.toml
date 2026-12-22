@@ -18,6 +18,7 @@ name = "EOR"
   "R1" = 0x11
   "R2" = 0x101
   "SCTLR_EL1" = 0
+  "HCR_EL2" = 0
   CurrentEL = 0
 
 [final]

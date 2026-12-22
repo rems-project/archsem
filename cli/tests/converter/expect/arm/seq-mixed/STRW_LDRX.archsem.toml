@@ -23,6 +23,7 @@ name = "STRW_LDRX"
   "R1" = 0x100
   "R2" = 0x2a
   "SCTLR_EL1" = 0
+  "HCR_EL2" = 0
   CurrentEL = 0
 
 [final]

@@ -13,6 +13,7 @@ R2 = 0x2a              # Value to store
 TTBR0_EL1 = 0x80000    # Page table base (physical address)
 TCR_EL1 = 0x0          # Translation control register
 SCTLR_EL1 = 0x1        # MMU enabled
+HCR_EL2 = 0
 ID_AA64MMFR1_EL1 = 0x0
 CurrentEL = 0b01
 

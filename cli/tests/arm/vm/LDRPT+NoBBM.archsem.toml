@@ -16,6 +16,7 @@ R4 = 0x8000001000      # VA to load from (second load)
 TTBR0_EL1 = 0x80000
 TCR_EL1 = 0x0
 SCTLR_EL1 = 0x1
+HCR_EL2 = 0
 ID_AA64MMFR1_EL1 = 0x0
 CurrentEL = 0b01
 

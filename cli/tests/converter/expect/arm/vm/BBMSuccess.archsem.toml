@@ -71,6 +71,7 @@ name = "BBMSuccess"
   "TTBR0_EL1" = 0x80000
   "TCR_EL1" = 0
   "SCTLR_EL1" = 1
+  "HCR_EL2" = 0
   "ESR_EL1" = 0
   "FAR_EL1" = 0
   "ELR_EL1" = 0
