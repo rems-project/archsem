@@ -231,6 +231,34 @@ Module CandidateExecutions (Arch : Arch) (Inter : InterfaceT Arch)
         destruct call; (right + left); abstract hauto lq:on.
       Defined.
 
+      (** This instruction either returned or ended in an ISA model failure *)
+      Definition iTrace_ret_or_failed (instr : iTrace ()) : Prop :=
+        match instr.2 with
+        | FTERet _ => True
+        | FTEOpenCall (GenericFail _) => True
+        | _ => False
+        end.
+
+      #[global] Instance iTrace_ret_or_failed_dec instr :
+        Decision (iTrace_ret_or_failed instr).
+      Proof using.
+        unfold iTrace_ret_or_failed.
+        destruct (instr.2) as [|[]|]; tc_solve.
+      Defined.
+
+      (** All instructions are complete, except possibly the last one of each
+          thread, which may end in an ISA model failure *)
+      Definition ISA_complete_or_last_failed pe :=
+        ∀ thread ∈ (vec_to_list pe.(events)),
+        (∀ instr ∈ removelast thread, instr.2 = FTERet ())
+        ∧ from_option iTrace_ret_or_failed True (last thread).
+
+      #[global] Instance ISA_complete_or_last_failed_dec pe :
+        Decision (ISA_complete_or_last_failed pe).
+      Proof using.
+        unfold ISA_complete_or_last_failed, from_option. tc_solve.
+      Defined.
+
       Definition lookup_instruction pe (tid iid : nat) :
           option (iTrace ()) :=
         traces ← pe.(events) !! tid;
