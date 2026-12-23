@@ -1350,13 +1350,24 @@ Module CandidateExecutions (Arch : Arch) (Inter : InterfaceT Arch)
       Notation archres := (archModel.res flag).
       Notation cand := (cand et).
 
+      (** Turns the verdict of an axiomatic model on [cd] into a model result:
+          - A final state is generated if the candidate is complete and all
+            threads hit a breakpoint.
+          - An error is generated if the model generated an error or accepted
+            a partial candidate that contains an ISA error.
+          - A flag is forwarded from the model. *)
       Definition to_archModel (axr : axres) {n} (cd : cand n)
         (term : terminationCondition n) : option (archres n term) :=
         match axr with
         | Ok Allowed =>
-            let finalState := cd_to_archState cd in
-            if decide (archState.is_terminated term finalState) is left p then
-              Some (archModel.Res.FinalState finalState p)
+            if decide (ISA_failed cd) then
+              Some (archModel.Res.Error
+                      "ISA model failure in an allowed execution")
+            else if decide (ISA_complete cd) then
+              let finalState := cd_to_archState cd in
+              if decide (archState.is_terminated term finalState) is left p then
+                Some (archModel.Res.FinalState finalState p)
+              else None
             else None
         | Ok Rejected => None
         | Ok (Flagged u) => Some (archModel.Res.Flagged u)
