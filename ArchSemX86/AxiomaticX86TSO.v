@@ -42,6 +42,7 @@ From ASCommon Require Import Options.
 From ASCommon Require Import Common GRel FMon.
 
 Require Import X86Inst.
+Import Candidate.
 
 (** This is an implementation of the x86 user-mode mixed-size Axiomatic model,
   translated from Herd's x86tso-mixed.cat 
@@ -49,7 +50,6 @@ Require Import X86Inst.
 *)
 
 Section Barriers.
-  Import Candidate.
   Context {et : exec_type} {nmth : nat}.
   Implicit Type cd : (t et nmth).
   Implicit Type b : barrier.
@@ -62,7 +62,6 @@ Section Barriers.
 End Barriers.
 
 Section Model.
-  Import Candidate.
   Context {nmth : nat}. (* number of threads *)
   Context {ms: exec_type}. (* mixed-size or not *)
   Context (cd : Candidate.t ms nmth).
@@ -177,10 +176,15 @@ End Model.
 
 Require Import ASCommon.CResult.
 
-(** The User x86 axiomatic model *)
+(** The User x86 axiomatic model
+
+    It only considers executions where all instructions are complete, except
+    possibly the last one of each thread, which may end in a [GenericFail].
+    Those executions are enough to find all the errors that the operational TSO
+    model can generate. *)
 Definition axmodel : Ax.t Candidate.NMS ∅ :=
   λ _ cd,
-    if decide (reg_internal cd) then
+    if decide (reg_internal cd ∧ ISA_complete_or_last_failed cd) then
       if decide (not_UB cd) then
         if decide (consistent cd) then Ok Ax.Allowed else Ok Ax.Rejected
       else Error "Undefined behaviour"
