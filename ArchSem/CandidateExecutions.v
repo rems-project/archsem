@@ -1035,13 +1035,13 @@ Module CandidateExecutions (Arch : Arch) (Inter : InterfaceT Arch)
 
     (** * Final memory state *)
 
-    (** Get the last write for each pa in candidate. If it's not in the map, it
-        was not written by the candidate *)
+    (** Get the last successful write in coherence order for each physical
+        address written by the candidate. *)
     Definition final_write_per_addr (cd : t) : gmap address (EID.t * bv 8) :=
       foldl
         (λ mmap '(eid, ev),
           match ev with
-          | MemWrite wr val _ &→ _ =>
+          | MemWrite wr val _ &→ Ok () =>
               foldl
                 (λ mmap i,
                   let addr := (MemReq.address wr `+Z` Z.of_nat i)%bv in
