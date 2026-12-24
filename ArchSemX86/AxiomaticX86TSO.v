@@ -151,6 +151,9 @@ Section Model.
       atomic : rmw ∩ (fre⨾ coe) = ∅;
       external_visibility : grel_irreflexive ob;
       reg_internal' :> reg_internal; (* Not part of original cat definition *)
+
+      (* Ensure that only writes are in the coherence order *)
+      only_writes_in_coherence : grel_dom (coherence cd) ∪ grel_rng (coherence cd) ⊆ W;
     }.
   #[export] Instance consistent_dec : Decision consistent := ltac:(decide_record).
 
@@ -158,9 +161,6 @@ Section Model.
   Record not_UB := {
       (* Ensure we are not fetching modified instructions *)
       initial_reads : IF ⊆ IR;
-
-      (* Ensure that only writes are in the coherence order *)
-      only_writes_in_coherence : grel_dom (coherence cd) ∪ grel_rng (coherence cd) ⊆ W;
 
       (* Memory events must be explicit or instruction fetch *)
       memory_events_permitted : (mem_events cd) ⊆ M ∪ IF;
