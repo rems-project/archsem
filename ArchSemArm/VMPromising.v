@@ -93,11 +93,20 @@ Definition pn_to_pa (p : pn) : address :=
 (** * Memory *)
 
 Module TLBI.
+  Inductive Stage :=
+  | S1
+  | S12.
+
+  #[global] Instance Stage_dec : EqDecision Stage.
+  Proof. solve_decision. Defined.
+
   Inductive t :=
   | All (tid : nat)
-  | Asid (tid : nat) (asid : bv 16)
-  | Va (tid : nat) (asid : bv 16) (upper : bool) (vpn : pn) (last : bool)
-  | Vaa (tid : nat) (upper : bool) (vpn : pn) (last : bool).
+  | Vmall (stg : Stage) (tid : nat) (vmid : bv 16)
+  | Asid (tid : nat) (vmid : bv 16) (asid : bv 16)
+  | Va (tid : nat) (vmid : bv 16) (asid : bv 16) (upper : bool) (vpn : pn) (last : bool)
+  | Vaa (tid : nat) (vmid : bv 16) (upper : bool) (vpn : pn) (last : bool)
+  | Ipa (tid : nat) (vmid : bv 16) (ipn : pn) (last : bool).
 
   #[global] Instance dec : EqDecision t.
   solve_decision.
@@ -106,50 +115,25 @@ Module TLBI.
   Definition tid (tlbi : t) : nat :=
     match tlbi with
     | All tid => tid
-    | Asid tid _ => tid
-    | Va tid _ _ _ _ => tid
-    | Vaa tid _ _ _ => tid
+    | Vmall _ tid _ => tid
+    | Asid tid _ _ => tid
+    | Va tid _ _ _ _ _ => tid
+    | Vaa tid _ _ _ _ => tid
+    | Ipa tid _ _ _ => tid
     end.
-
-  Definition asid_opt (tlbi : t) : option (bv 16) :=
-    match tlbi with
-    | All _ => None
-    | Asid _ asid => Some asid
-    | Va _ asid _ _ _ => Some asid
-    | Vaa _ _ _ _ => None
-    end.
-
-  Definition asid (tlbi : t) : bv 16 :=
-    default (Z_to_bv 16 0) (asid_opt tlbi).
-
-  Definition vpn_opt (tlbi : t) : option pn :=
-    match tlbi with
-    | All _ => None
-    | Asid _ _ => None
-    | Va _ _ _ vpn _ => Some vpn
-    | Vaa _ _ vpn _ => Some vpn
-    end.
-
-  Definition vpn (tlbi : t) : pn := default 0%bv (vpn_opt tlbi).
 
   Definition last_opt (tlbi : t) : option bool :=
     match tlbi with
     | All _ => None
-    | Asid _ _ => None
-    | Va _ _ _ _ last => Some last
-    | Vaa _ _ _ last => Some last
+    | Vmall _ _ _ => None
+    | Asid _ _ _ => None
+    | Va _ _ _ _ _ last => Some last
+    | Vaa _ _ _ _ last => Some last
+    | Ipa _ _ _ last => Some last
     end.
 
   Definition last (tlbi : t) : bool :=
     default false (last_opt tlbi).
-
-  Definition upper_opt (tlbi : t) : option bool :=
-    match tlbi with
-    | All _ => None
-    | Asid _ _ => None
-    | Va _ _ upper _ _ => Some upper
-    | Vaa _ upper _ _ => Some upper
-    end.
 End TLBI.
 
 (** Events in the VMPromising history can be either memory writes or TLBI
@@ -1090,14 +1074,15 @@ Module TLB.
         fill_from_entries (lvl0_entries ++ relevant_entries).
 
       (** Invalidate all entries of this single-stage TLB matching [affects] at
-          [time] and reload entries that remain reachable from [active_roots].
+          [time] and, when [do_fill] is true, reload entries that remain
+          reachable from [active_roots].
 
           The reloading strategy differs depending on whether [last] is set:
           for last-level invalidations, parent table entries remain valid so we
           reload from each affected entry's parent table; for non-last
           invalidations, the whole chain from level 0 is invalidated so we
           reload from [active_roots]. *)
-      Definition invalidate_tlbi (active_roots : list root)
+      Definition invalidate_tlbi (do_fill : bool) (active_roots : list root)
           (tlbi_tid : nat) (last : bool)
           (affects : FE.t → Prop) `{∀ fe, Decision (affects fe)} : tlb_mon () :=
         (* Rollback can leave entries that have not been loaded yet. *)
@@ -1110,9 +1095,9 @@ Module TLB.
           parent_entries ← for entry in entries do
             let page := FE.cur_table entry in
             mset vatlb (alter invalidate entry);;
-            get_relevant_entries tags page
+            if do_fill then get_relevant_entries tags page else mret []
           end |$> List.concat;
-          fill_from_entries parent_entries
+          if do_fill then fill_from_entries parent_entries else mret ()
         else
           let inv_if_affected fe evs :=
             if decide (affects fe) then
@@ -1120,7 +1105,7 @@ Module TLB.
             else evs
           in
           mset vatlb (VATLB.map_fe inv_if_affected);;
-          fill_from_roots active_roots.
+          if do_fill then fill_from_roots active_roots else mret ().
     End TLBFillTime.
   End TLBFill.
 
@@ -1350,7 +1335,10 @@ Module VATLB := TLB.VATLB.
     With Stage 2, [Key.t] includes the VMID and each [Slot.sub_s2] holds
     the Stage-2 tails for that Stage-1 entry.
     - Event-interval invariant: every tail entry's active time intervals in
-      [sub_s2] are contained within its parent root's active time intervals. *)
+      [sub_s2] are contained within its parent root's active time intervals.
+    - [TLBI.Ipa] leaves [S1TLB] (both roots and their [sub_s2] maps) untouched,
+      whereas non-IPAS2 TLBIs affecting a root invalidate both the root and all
+      entries in its [sub_s2] at the same timestamp. *)
 Module S1TLB.
   Module Key.
     Record t :=
@@ -1432,6 +1420,12 @@ Module S1TLB.
     Definition ttbr (fe : t) : bv 64 := fe.2.(Entry.val_ttbr).
     Definition steps (fe : t) : list (option TLB.FE.t * bv 64) := fe.2.(Entry.steps).
     Definition pte (fe : t) : bv 64 := Entry.pte fe.2.
+
+    (** A direct Stage-1 entry is outside the VMID namespace. *)
+    Definition matches_vmid (v : bv 16) (fe : t) : Prop :=
+      if vmid fe is Some tag then tag = v else True.
+    #[export] Instance Decision_matches_vmid v fe : Decision (matches_vmid v fe).
+    Proof. unfold_decide. Defined.
 
     Definition is_s1_leaf (fe : t) : Prop := is_accessible_final (lvl fe) (pte fe).
     #[export] Typeclasses Transparent is_s1_leaf.
@@ -1742,25 +1736,30 @@ Module S1TLB.
       parents ← relevant_parents (remove_dups sr1.*1.*1) page;
       fill_direct (entries ++ parents).
 
-    Definition affects_va (upper : bool) (vpn : pn)
+    Definition affects_va (vmid : bv 16) (upper : bool) (vpn : pn)
         (last : bool) (fe1 : FE.t) : Prop :=
+      FE.matches_vmid vmid fe1 ∧
       FE.upper fe1 = upper ∧
       vpn_prefix (FE.lvl fe1) vpn = FE.vap fe1 ∧
       (if last then FE.is_s1_leaf fe1 else True).
-    Instance Decision_affects_va upper vpn last fe1 :
-      Decision (affects_va upper vpn last fe1).
+    Instance Decision_affects_va vmid upper vpn last fe1 :
+      Decision (affects_va vmid upper vpn last fe1).
     Proof. unfold_decide. Defined.
 
-    (** Decide if a Stage-1 TLBI instruction affects a direct Stage-1 entry. *)
+    (** Decide if a TLBI instruction affects a Stage-1 entry
+        ([tlbi-affects_s1]). Crucially, [TLBI.Ipa] does NOT affect [s1]. *)
     Definition affects (tlbi : TLBI.t) (fe1 : FE.t) : Prop :=
       match tlbi with
       | TLBI.All _ => True
-      | TLBI.Asid _ asid => FE.asid fe1 = Some asid
-      | TLBI.Va _ asid upper vpn last =>
+      | TLBI.Vmall _ _ vmid => FE.matches_vmid vmid fe1
+      | TLBI.Asid _ vmid asid =>
+          FE.matches_vmid vmid fe1 ∧ FE.asid fe1 = Some asid
+      | TLBI.Va _ vmid asid upper vpn last =>
           (FE.asid fe1 = None ∨ FE.asid fe1 = Some asid) ∧
-          affects_va upper vpn last fe1
-      | TLBI.Vaa _ upper vpn last =>
-          affects_va upper vpn last fe1
+          affects_va vmid upper vpn last fe1
+      | TLBI.Vaa _ vmid upper vpn last =>
+          affects_va vmid upper vpn last fe1
+      | TLBI.Ipa _ _ _ _ => False
       end.
     Instance Decision_affects (tlbi : TLBI.t) (fe1 : FE.t) :
       Decision (affects tlbi fe1).
@@ -1768,9 +1767,8 @@ Module S1TLB.
 
     (** Invalidate each affected entry and its tails together. For direct
         last-level invalidations, reload only from the affected pages' parents. *)
-    Definition invalidate_tlbi (do_fill : bool) (sr1 : list TLB.root)
+    Definition invalidate_tlbi (do_fill : bool) (sr1 sr2 : list TLB.root)
         (tlbi : TLBI.t) (s2 : option TLB.t) : s1_mon () :=
-      if s2 is Some _ then mthrow "Stage-2 TLBIs are not yet supported" else
       let inv_evs evs :=
         if evs is [] then [] else (TLB.Entry.Tlbi (TLBI.tid tlbi), time) :: evs in
       let inv fe slot :=
@@ -1780,6 +1778,7 @@ Module S1TLB.
         else slot in
       mSet (map_fe inv);;
       if negb do_fill then mret () else
+      if s2 is Some s2 then fill_nested sr1 sr2 s2 else
       if TLBI.last tlbi then
         es ← mget entries;
         let pages := map_fold (λ k bucket acc,
@@ -1980,6 +1979,30 @@ Module TLBs.
       reg_lookup ID_AA64MMFR1_EL1 iregs;
     mmfr1 |> bv_extract 36 4 |> bv_unsigned |> Z.to_N |> mret.
 
+  (** Decide if a full entry is affected by an invalidation by VA/IPA *)
+  Definition affects_va (upper : bool) (vpn : pn) (last : bool)
+      (fe : TLB.FE.t) : Prop :=
+    (vpn_prefix (TLB.FE.lvl fe) vpn = (TLB.FE.va fe))
+    ∧ (if last then is_final (TLB.FE.lvl fe) (TLB.FE.pte fe) else True)
+    ∧ (upper = TLB.FE.upper fe).
+  Instance Decision_affects_va (upper : bool) (vpn : pn) (last : bool)
+      (fe : TLB.FE.t) :
+    Decision (affects_va upper vpn last fe).
+  Proof. unfold_decide. Defined.
+
+  (** Decide if a TLBI instruction affects a Stage-2 entry ([tlbi-affects_s2]). *)
+  Definition affects_s2 (tlbi : TLBI.t) (fe2 : TLB.FE.t) : Prop :=
+    match tlbi with
+    | TLBI.All _ => True
+    | TLBI.Vmall TLBI.S12 _ vmid => TLB.FE.asid fe2 = Some vmid
+    | TLBI.Ipa _ vmid ipn last =>
+        TLB.FE.asid fe2 = Some vmid ∧ affects_va false ipn last fe2
+    | _ => False
+    end.
+  Instance Decision_affects_s2 (tlbi : TLBI.t) (fe2 : TLB.FE.t) :
+    Decision (affects_s2 tlbi fe2).
+  Proof. unfold_decide. Defined.
+
   Notation tlbs_mon := (stateT t (result string)).
 
   (** Stage 1 uses the independent Stage-2 TLB after the same event. *)
@@ -2022,11 +2045,13 @@ Module TLBs.
           on [el_active time] (Arm ARM D8.1.5.1). *)
       Definition fill_tlbi (sr1 sr2 : list TLB.root) (tlbi : TLBI.t) :
           tlbs_mon () :=
+        let tlbi_tid := TLBI.tid tlbi in
         let do_fill := el_active time in
         present ← mget pte_present;
         update
-          (mthrow "Stage-2 TLBIs are not yet supported")
-          (S1TLB.invalidate_tlbi imem mem present time do_fill sr1 tlbi).
+          (TLB.invalidate_tlbi imem mem present time do_fill sr2
+            tlbi_tid (TLBI.last tlbi) (affects_s2 tlbi))
+          (S1TLB.invalidate_tlbi imem mem present time do_fill sr1 sr2 tlbi).
 
       (** Update all active TLBs for the event present at [time]. *)
       Definition fill_event (sr1 sr2 : list TLB.root) (ev : Ev.t) :
@@ -2119,6 +2144,14 @@ Module TLBs.
       roll_back time;;
       mset s1 (fmap (set S1TLB.roots ((asid_root, time)::.)));;
       fill_after_root_add [asid_root] [] time.
+
+    (** Add a new Stage-2 root context at time [time]. *)
+    Definition fill_vmid_root (vmid : bv 16) (val_vttbr : bv 64) (time : nat) :
+        tlbs_mon () :=
+      let s2_root : TLB.root := (vmid, val_vttbr, false) in
+      roll_back time;;
+      mset s2 (fmap (set TLB.roots ((s2_root, time)::.)));;
+      fill_after_root_add [] [s2_root] time.
 
     (** Add a new event at the end of memory. Called whenever a promise is made. *)
     Definition fill_promise (ev : Ev.t) : tlbs_mon () :=
@@ -2237,8 +2270,8 @@ Module TState.
 
         (* Per-byte coherence views *)
         coh : gmap address view;
-        (* Per-ASID/page-offset translation coherence views. *)
-        tcoh : gmap (bv 16 * bv 12)%type view;
+        (* Per-VMID/ASID/page-offset translation coherence views. *)
+        tcoh : gmap (bv 16 * bv 16 * bv 12)%type view;
 
         vrd : view; (* The maximum output view of a read  *)
         vwr : view; (* The maximum output view of a write  *)
@@ -2456,9 +2489,9 @@ Module TState.
                 mret ()
               else mret ()
           | VTTBR_EL2 =>
-              λ _,
+              λ val,
               if has_s2 ts then
-                mthrow "Dynamic VTTBR_EL2 writes are not yet supported"
+                TLBs.fill_vmid_root tid imem mem el_active (bv_extract 48 16 val) val v
               else mret ()
           | _ => λ _, mret ()
          end val) ts;
@@ -2489,25 +2522,25 @@ Module TState.
   Definition va_page_offsets (va : bv 64) (size : N) : list (bv 12) :=
     map (λ n, bv_extract 0 12 (va `+Z` (Z.of_N n))%bv) (seqN 0 size).
 
-  Definition get_tcoh (asid : bv 16) (page_offset : bv 12) (ts : t) : view :=
-    ts.(tcoh) !!! (asid, page_offset).
+  Definition get_tcoh (vmid asid : bv 16) (page_offset : bv 12) (ts : t) : view :=
+    ts.(tcoh) !!! (vmid, asid, page_offset).
 
-  Definition update_tcoh (asid : bv 16) (page_offset : bv 12) (v : view) (ts : t) : t :=
+  Definition update_tcoh (vmid asid : bv 16) (page_offset : bv 12) (v : view) (ts : t) : t :=
     set tcoh
       (partial_alter (λ ov, Some (max v (default 0 ov)))
-        (asid, page_offset)) ts.
+        (vmid, asid, page_offset)) ts.
 
-  Definition update_tcohs (asid : bv 16) (page_offsets : list (bv 12)) (v : view) (ts : t) : t :=
-    foldr (λ page_offset, update_tcoh asid page_offset v) ts page_offsets.
+  Definition update_tcohs (vmid asid : bv 16) (page_offsets : list (bv 12)) (v : view) (ts : t) : t :=
+    foldr (λ page_offset, update_tcoh vmid asid page_offset v) ts page_offsets.
 
-  Definition tcohs_before_inv_time (asid : bv 16) (page_offsets : list (bv 12))
+  Definition tcohs_before_inv_time (vmid asid : bv 16) (page_offsets : list (bv 12))
       (inv_time : option nat) (ts : t) : Prop :=
     match inv_time with
-    | Some inv_t => ∀ page_offset ∈ page_offsets, (get_tcoh asid page_offset ts < inv_t)%nat
+    | Some inv_t => ∀ page_offset ∈ page_offsets, (get_tcoh vmid asid page_offset ts < inv_t)%nat
     | None => True
     end.
-  #[global] Instance Decision_tcohs_before_inv_time asid page_offsets inv_time ts :
-    Decision (tcohs_before_inv_time asid page_offsets inv_time ts).
+  #[global] Instance Decision_tcohs_before_inv_time vmid asid page_offsets inv_time ts :
+    Decision (tcohs_before_inv_time vmid asid page_offsets inv_time ts).
   Proof. unfold_decide. Defined.
 
   (** Updates the forwarding bank for an address. *)
@@ -2659,6 +2692,12 @@ Module TState.
       |> mret
     end |$> List.concat.
 
+  Definition active_vttbrs (ts : t) (vmid : bv 16) (vttbr : bv 64) : list (bv 64 * view) :=
+    let matched :=
+      default [(vttbr, 0%nat)] (read_sreg_indirect ts VTTBR_EL2)
+      |> filter (λ '(r, _), bv_extract 48 16 r = vmid) in
+    if matched is [] then [(vttbr, 0%nat)] else matched.
+
   Definition read_lvl0_inv_s2 (imem : memoryMap) (mem : Memory.t)
       (s1_root : option (bv 64)) (vttbr : bv 64) (ipa_pn : pn)
       (tmin tmax : nat) : list TLB.Result.t :=
@@ -2679,7 +2718,9 @@ Module TState.
     let from_tlb := TLB.lookup_s2 tid imem mem s2 ifetch vmid ipn tmin_ok tmin_unc tmax in
     let from_lvl0_inv :=
       if decide (tmin_unc ≤ tmax) then
-        read_lvl0_inv_s2 imem mem None vttbr ipn tmin_unc tmax
+        active_vttbrs ts vmid vttbr
+        |> map (λ '(r, vr), read_lvl0_inv_s2 imem mem None r ipn (tmin_unc ⊔ vr) tmax)
+        |> List.concat
       else [] in
     mret (TLB.Result.merge (from_tlb ++ from_lvl0_inv)).
 
@@ -2697,7 +2738,7 @@ Module TState.
       else Ok [(ttbr0, 0%nat)] in
     if nested is Some (s2, vttbr) then
       s1_ttbrs ← roots ();
-      let vttbrs := [(vttbr, 0%nat)] in
+      let vttbrs := active_vttbrs ts vmid vttbr in
       let from_tlb :=
         S1TLB.lookup_nested tid imem mem s1 s2 ifetch accdesc upper vpn vmid asid
           vttbrs s1_ttbrs tmin_ok tmin_unc tmax in
@@ -3317,22 +3358,30 @@ Definition run_tlbi (viio : view) (tlbi : TLBIInfo) : prom_mon (option view) :=
   guard_or
     "TLBIs in other regimes than EL10 are unsupported"
     (tlbi.(TLBIInfo_rec).(TLBIRecord_regime) = Regime_EL10);;
+  let vmid := tlbi.(TLBIInfo_rec).(TLBIRecord_vmid) in
   let asid := tlbi.(TLBIInfo_rec).(TLBIRecord_asid) in
-  let va := tlbi.(TLBIInfo_rec).(TLBIRecord_address) in
+  let addr := tlbi.(TLBIInfo_rec).(TLBIRecord_address) in
   let last := tlbi.(TLBIInfo_rec).(TLBIRecord_level) =? TLBILevel_Last in
-  let upper := bv_extract 55 1 va =? 1%bv in
-  let vpn := va_to_vpn va in
+  let upper := bv_extract 55 1 addr =? 1%bv in
+  let vpn := va_to_vpn addr in
   ts ← mget PPState.state;
   iis ← mget PPState.iis;
+  (* Note: when the TLBI is VMID-scoped, sail-tiny-arm has already read
+     VTTBR_EL2 via VMID_read(), so its view is already included in IIS.strict. *)
   let vpre := ts.(TState.vcse) ⊔ ts.(TState.vdsb) ⊔ ((*iio*) IIS.strict iis)
               ⊔ viio ⊔ ts.(TState.vspec) in
   '(tlbiev : TLBI.t) ←
     match tlbi.(TLBIInfo_rec).(TLBIRecord_op) with
     | TLBIOp_ALL => mret $ TLBI.All tid
-    | TLBIOp_VMALL => mret $ TLBI.All tid
-    | TLBIOp_ASID => mret $ TLBI.Asid tid asid
-    | TLBIOp_VAA => mret $ TLBI.Vaa tid upper vpn last
-    | TLBIOp_VA => mret $ TLBI.Va tid asid upper vpn last
+    | TLBIOp_VMALL => mret $ TLBI.Vmall TLBI.S1 tid vmid
+    | TLBIOp_VMALLS12 => mret $ TLBI.Vmall TLBI.S12 tid vmid
+    | TLBIOp_ASID => mret $ TLBI.Asid tid vmid asid
+    | TLBIOp_VAA => mret $ TLBI.Vaa tid vmid upper vpn last
+    | TLBIOp_VA => mret $ TLBI.Va tid vmid asid upper vpn last
+    | TLBIOp_IPAS2 =>
+        guard_or "TLBI IPAS2 address out of 48-bit IPA range"
+          (bv_extract 48 16 addr = 0%bv);;
+        mret $ TLBI.Ipa tid vmid vpn last
     | _ => mthrow "Unsupported kind of TLBI"
     end;
   let recipients :=
@@ -3451,9 +3500,9 @@ Definition run_outer_trans_start (trans_start : TranslationStartInfo) : prom_mon
       else out_of_range_res;
   let '(tres, inv_time) := trans_res in
   let page_offsets := TState.va_page_offsets va size in
-  guard_discard (TState.tcohs_before_inv_time asid page_offsets inv_time ts);;
+  guard_discard (TState.tcohs_before_inv_time vmid asid page_offsets inv_time ts);;
   mset PPState.state $
-    TState.update_tcohs asid page_offsets tres.(IIS.TransRes.trans_start);;
+    TState.update_tcohs vmid asid page_offsets tres.(IIS.TransRes.trans_start);;
   mset PPState.iis $ IIS.set_trs tres;;
   mset PPState.iis $ IIS.set_inv_time inv_time.
 
