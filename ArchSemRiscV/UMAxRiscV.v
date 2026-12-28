@@ -44,10 +44,12 @@ From ASCommon Require Import Common GRel FMon.
 Require Import RiscVInst.
 Require Import GenAxiomaticRiscV.
 
+Import Candidate.
+
 (** This is an implementation of the RISC-V user-mode Axiomatic model. It does
-    not support mixed-size accesses. *)
+    not support mixed-size accesses. It assumes normal RAM with no external
+    write aborts. *)
 Section UMRiscV.
-  Import Candidate.
   Context (regs_whitelist : gset reg).
   Context {nmth : nat}.
   Context (cd : Candidate.t NMS nmth).
@@ -196,9 +198,9 @@ End UMRiscV.
 Require Import ASCommon.CResult.
 
 (** The User RISC-V axiomatic model *)
-Definition axmodel regs_whitelist : Ax.t Candidate.NMS ∅ :=
+Definition axmodel regs_whitelist : Ax.t NMS ∅ :=
   λ _ cd,
-    if decide (AxRiscVNames.reg_coherence cd) then
+    if decide (AxRiscVNames.reg_coherence cd ∧ mem_write_aborts cd = ∅) then
       if decide (not_UB regs_whitelist cd) then
         if decide (consistent cd) then Ok Ax.Allowed else Ok Ax.Rejected
       else Error "Undefined behaviour"
