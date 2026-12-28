@@ -144,6 +144,134 @@ Module GenPromising (Arch : Arch) (Inter : InterfaceT Arch)
     Definition cut_after_with_timestamps (v : nat) (mem : t) : list (ev * nat) :=
       take (length mem - v) (attach_timestamps mem).
 
+  Lemma attach_timestamps_time_le (event : ev) (mem : t) ts :
+    (event, ts) ∈ attach_timestamps mem →
+    (ts ≤ length mem)%nat.
+  Proof.
+    induction mem as [|event0 mem IH]; cbn.
+    - set_solver.
+    - intro Hin.
+      apply elem_of_cons in Hin as [Heq|Hin].
+      + inversion Heq.
+        lia.
+      + specialize (IH Hin).
+        lia.
+  Qed.
+
+  Lemma cut_after_with_timestamps_time_le (event : ev) (mem : t) v ts :
+    (event, ts) ∈ cut_after_with_timestamps v mem →
+    (ts ≤ length mem)%nat.
+  Proof.
+    unfold cut_after_with_timestamps.
+    intro Hin.
+    apply elem_of_take in Hin as [i [Hlookup _]].
+    eapply attach_timestamps_time_le.
+    eapply list_elem_of_lookup_2.
+    exact Hlookup.
+  Qed.
+
+  Lemma lookup_latest (event : ev) (mem : t) :
+    ((event :: mem : t) !! length (event :: mem)) = Some event.
+  Proof.
+    unfold lookup, lookup_inst.
+    cbn [length].
+    destruct (S (length mem) =? 0)%nat eqn:Hzero.
+    - apply Nat.eqb_eq in Hzero.
+      lia.
+    - clear Hzero.
+      replace (S (length mem) <=? length (event :: mem))%nat with true
+        by (symmetry; apply Nat.leb_le; cbn; lia).
+      replace (length (event :: mem) - S (length mem))%nat with 0%nat
+        by (cbn; lia).
+      reflexivity.
+  Qed.
+
+  Lemma lookup_cons_inv_same (event : ev) (mem : t) ts :
+    ((event :: mem : t) !! ts) = Some event →
+    mem !! ts = Some event ∨ ts = length (event :: mem).
+  Proof.
+    destruct ts as [|ts].
+    - unfold lookup, lookup_inst.
+      cbn.
+      discriminate.
+    - unfold lookup, lookup_inst.
+      cbn [length].
+      replace (S ts =? 0)%nat with false by reflexivity.
+      destruct (S ts <=? S (length mem))%nat eqn:Hnew.
+      + apply Nat.leb_le in Hnew.
+        destruct (S ts <=? length mem)%nat eqn:Hold.
+        * intro H.
+          left.
+          apply Nat.leb_le in Hold.
+          replace (S (length mem) - S ts)%nat with
+            (S (length mem - S ts))%nat in H by lia.
+          rewrite nth_error_cons_succ in H.
+          replace (S ts =? 0)%nat with false by reflexivity.
+          replace (S ts <=? length mem)%nat with true
+            by (symmetry; apply Nat.leb_le; lia).
+          exact H.
+        * intro H.
+          right.
+          apply Nat.leb_gt in Hold.
+          cbn.
+          lia.
+      + discriminate.
+  Qed.
+
+  Lemma lookup_cons_old (event : ev) (mem : t) ts :
+    (ts ≤ length mem)%nat →
+    ((event :: mem : t) !! ts) = mem !! ts.
+  Proof.
+    intro Hle.
+    destruct ts as [|ts].
+    - reflexivity.
+    - unfold lookup, lookup_inst.
+      cbn [length].
+      replace (S ts =? 0)%nat with false by reflexivity.
+      destruct (S ts <=? length mem)%nat eqn:Hold.
+      + replace (S ts <=? S (length mem))%nat with true.
+        * replace (S (length mem) - S ts)%nat with
+            (S (length mem - S ts))%nat by lia.
+          rewrite nth_error_cons_succ.
+          reflexivity.
+        * symmetry.
+          apply Nat.leb_le.
+          lia.
+      + apply Nat.leb_gt in Hold.
+        replace (S ts <=? S (length mem))%nat with false.
+        * reflexivity.
+        * symmetry.
+          apply Nat.leb_gt.
+          lia.
+  Qed.
+
+  Lemma cut_before_cons_old (event : ev) (mem : t) ts :
+    (ts ≤ length mem)%nat →
+    cut_before ts (event :: mem) = cut_before ts mem.
+  Proof.
+    intro Hle.
+    unfold cut_before.
+    cbn [length].
+    replace (S (length mem) - ts)%nat with
+      (S (length mem - ts))%nat by lia.
+    cbn.
+    reflexivity.
+  Qed.
+
+  Lemma cut_after_with_timestamps_cons_old (event : ev) (mem : t) ts :
+    (ts ≤ length mem)%nat →
+    cut_after_with_timestamps ts (event :: mem) =
+      (event, length (event :: mem)) :: cut_after_with_timestamps ts mem.
+  Proof.
+    intro Hle.
+    unfold cut_after_with_timestamps.
+    cbn [attach_timestamps length].
+    replace (S (length mem) - ts)%nat with
+      (S (length mem - ts))%nat by lia.
+    reflexivity.
+  Qed.
+
+
     (** Promises an event and adds it at the end of memory *)
     Definition promise (e : ev) : Exec.t t string nat :=
       mSet (cons e);;
@@ -420,6 +548,20 @@ Module GenPromising (Arch : Arch) (Inter : InterfaceT Arch)
   #[global] Arguments Model : clear implicits.
   End Promising.
 
+  (** The normalization proof uses prefix certificates and replays freshly
+      created events at every other thread. The default configuration keeps
+      the optimized enumerator and final-state computation. *)
+  Module Type SearchConfig.
+    Parameter normalization : bool.
+  End SearchConfig.
+  Module DefaultSearch.
+    Definition normalization := false.
+  End DefaultSearch.
+  Module NormalizationSearch.
+    Definition normalization := true.
+  End NormalizationSearch.
+
+  Module WithSearch (Config : SearchConfig).
   Module PState. (* namespace *)
     Section PS.
       Context {tState : Type}.
@@ -487,12 +629,36 @@ Module GenPromising (Arch : Arch) (Inter : InterfaceT Arch)
           |> setv (tstate tid) ppst.(PPState.state)
           |> setv events ppst.(PPState.mem).
 
-      (** Run on instruction in specific thread by tid, allowing new promises *)
+      (** Deliver fresh instruction events to the other threads, oldest first.
+          The executing thread has already processed them in its outcome
+          handlers. Each hook receives the history ending at that event. *)
+      Fixpoint broadcast_fresh (owner : fin n) (imem : memoryMap)
+          (base extra : list mEvent) (states : vec tState n) :
+          result string (vec tState n) :=
+        match extra with
+        | [] => mret states
+        | event :: older =>
+            states ← broadcast_fresh owner imem base older states;
+            vimapM (λ tid ts,
+              if decide (tid = owner) then mret ts
+              else prom.(emit_promise) tid imem (event :: older ++ base)%list event ts)
+              states
+        end.
+
+      (** Run one instruction. In the normalization configuration, deliver
+          its fresh events to other threads before the next step. *)
       Definition run_tid (tid : fin n) : Exec.t t string () :=
         st ← mGet;
         let handler out :=
           prom.(handle_outcome) n tid (st.(initmem)) out |$> fst in
-        Exec.liftSt (PState_PPState tid) (cinterp handler isem).
+        let step := Exec.liftSt (PState_PPState tid) (cinterp handler isem) in
+        if Config.normalization then
+          step;;
+          next ← mGet;
+          let extra := take (length next.(events) - length st.(events)) next.(events) in
+          states ← mlift $ broadcast_fresh tid st.(initmem) st.(events) extra next.(tstates);
+          msetv tstates states
+        else step.
 
       (** Emit a promise, updating every thread state. The thread that made
           the promise is [prom.(mEvent_tid) event] *)
@@ -633,6 +799,15 @@ Module GenPromising (Arch : Arch) (Inter : InterfaceT Arch)
         err ← mchoosel errs;
         mthrow err.
 
+    Definition validate_final_state (st : t) : Exec.t t string unit :=
+      guard_discard $ nopromises prom st;;
+      let errs := check_valid_end prom st in
+      if errs is [] then
+        mret ()
+      else
+        err ← mchoosel errs;
+        mthrow err.
+
     (** Convert a final promising state to a generic final state *)
     Definition to_final_archState (f : final) :
         {s & archState.is_terminated term s} :=
@@ -666,34 +841,44 @@ Module GenPromising (Arch : Arch) (Inter : InterfaceT Arch)
         else
           mret res.
 
+      (** Keep the candidates introduced by a completed instruction even if
+          every continuation later discards. Only the continuing branch can
+          produce a terminated thread. *)
+      Definition retain_new_candidates (previous : list mEvent)
+          (next : Exec.t (list mEvent * PPState.t tState mEvent iis) string RunEnd) :
+          Exec.t (list mEvent * PPState.t tState mEvent iis) string RunEnd :=
+        λ st, let res := next st in
+          if (length previous <? length st.1)%nat then
+            Exec.make ((st, StoppedEarly) :: res.(Exec.results)) res.(Exec.errors)
+          else res.
+
       (** Runs a thread sequentially to termination, collecting all promises
           that had to be made. Returns [OutOfFuel] if it ran out of fuel during
-          exploration. Returns [StoppedEarly] if the thread state guarantees
-          that no new promise can be found anymore, which also means that this
-          run cannot reach a final state. [fuel] is the maximum number of
-          instructions to be run.
-
-          Runs that end with previous promises still outstanding are discarded:
-          they cannot certify any new promise. This holds for [StoppedEarly]
-          because the view of any further event is above [base], so it's too
-          late to fulfill any promise already in memory. *)
+          exploration. A [StoppedEarly] result records either an instruction
+          prefix that added candidates or a thread whose minimum view rules
+          out further candidates. [fuel] is the maximum number of
+          instructions to be run. The default search discards stopped or terminated
+          branches with outstanding promises. *)
       Fixpoint run_to_termination (fuel : nat) (base : nat) :
           Exec.t (list mEvent * PPState.t tState mEvent iis) string RunEnd :=
         ts ← mget (PPState.state ∘ snd);
         if decide (base < prom.(tState_min_new_prom_view) ts)%nat then
-          guard_discard (prom.(tState_nopromises) ts);;
-          mret StoppedEarly
+          if Config.normalization then mret StoppedEarly
+          else guard_discard (prom.(tState_nopromises) ts);; mret StoppedEarly
         else if terminated_ts prom (term !!! tid) ts then
-          guard_discard (prom.(tState_nopromises) ts);;
-          mret Terminated
+          if Config.normalization then mret Terminated
+          else guard_discard (prom.(tState_nopromises) ts);; mret Terminated
         else
           match fuel with
           | 0%nat => mret OutOfFuel
-          | S fuel =>
-              msetv (PPState.iis ∘ snd) prom.(iis_init);;
+          | S fuel => (λ before,
+              (msetv (PPState.iis ∘ snd) prom.(iis_init);;
               let handler := run_outcome_with_promise base in
               cinterp handler isem;;
-              run_to_termination fuel base
+              let next := run_to_termination fuel base in
+              if Config.normalization then retain_new_candidates before.1 next
+              else next) before)
+              : Exec.t (list mEvent * PPState.t tState mEvent iis) string RunEnd
           end.
 
       Record EnumerationResult :=
@@ -748,6 +933,13 @@ Module GenPromising (Arch : Arch) (Inter : InterfaceT Arch)
         || negb (is_emptyb (final_states res))
         || negb (is_emptyb (errors res)).
 
+      Definition enumerate_results_filtered (fuel : nat) (ts : tState)
+          (mem : PromMemory.t mEvent) : EnumerationResult :=
+        let raw := enumerate_results fuel ts mem in
+        {|promises := prom.(filter_promises) n tid mem raw.(promises);
+          final_states := raw.(final_states);
+          errors := raw.(errors);
+          out_of_fuel := raw.(out_of_fuel)|}.
     End EnumerateResult.
 
     (** Choose one of the promises of an enumeration result, filtered against
@@ -759,13 +951,13 @@ Module GenPromising (Arch : Arch) (Inter : InterfaceT Arch)
     (** Get a list of possible promises for a thread by tid *)
     Definition promise_select_tid (fuel : nat) (st : t)
         (tid : fin n) : Exec.res string mEvent :=
-      let res :=
-        enumerate_results tid (initmem st) fuel (tstate tid st) (events st)
+      let (promises, _, _, out_of_fuel) :=
+        enumerate_results_filtered tid (initmem st) fuel (tstate tid st) (events st)
       in
-      if out_of_fuel res then
+      if out_of_fuel then
         b ← mchoosef bool;
-        if (b : bool) then mthrow "out of fuel" else choose_promise st tid res
-      else choose_promise st tid res.
+        if (b : bool) then mthrow "out of fuel" else mchoosel promises
+      else mchoosel promises.
 
     (** The state of the promise-first model: a regular [PState.t], along with
         a cache of previous enumerations that are still valid *)
@@ -805,7 +997,7 @@ Module GenPromising (Arch : Arch) (Inter : InterfaceT Arch)
         Exec.t t string (option {s & archState.is_terminated term s}) :=
       st ← mGet;
       if decide $ terminated prom term st is left pt then
-        mlift $ validate_final st;;
+        (if Config.normalization then validate_final_state st else mlift $ validate_final st);;
         mret (Some (to_final_archState (make_final st pt)))
       else
         run_step fuel;;
@@ -836,59 +1028,105 @@ Module GenPromising (Arch : Arch) (Inter : InterfaceT Arch)
             if enum_cache pst !!! tid is Some res then res
             else enumerate_results tid (initmem st) fuel ts (events st)
           ) (tstates st) in
-      (* If a thread has no behaviour, there is not point in keeping exploring
-         the other threads. The only way it can have no behaviour (assuming the
-         ISA always has a behaviour), is if it can't fulfil its outstanding
-         promises. Hence adding new promises can't make it have a normal
-         behaviour again. It could make it have new errors though, so this might
-         prune some error in some corner cases, mathematically correct error
-         (UB) management is future work *)
-      guard_discard' (∀ tid, has_behaviour (execution_results !!! tid));;
+      let explore '() :=
+        opt ← mchoosel (seq 0 4);
+        match opt : nat with
+        | 0 =>
+          tid ← mchoosef (fin n);
+          next_ev ← mlift (choose_promise st tid (execution_results !!! tid));
+          nst ← mlift (promise prom next_ev st);
+          let cache :=
+            vimap (λ tid res,
+                if prom.(mEvent_affects) next_ev tid then None else Some res)
+              execution_results in
+          mSetv (PFMake nst cache);;
+          mret None
+        | 1 =>
+          if Config.normalization then
+            (* Compute cartesian products of the possible thread states *)
+            (tstates ← mchoosel $ cprodn (vmap final_states execution_results);
+            (* Lift them into full promising state *)
+            let st := Make tstates st.(initmem) st.(events) in
+            (* Discard the non-terminated ones *)
+            term_proof ← guard_discard $ terminated prom term st;
+            mlift $ validate_final st;;
+            mret (Some (to_final_archState (make_final st term_proof))))
+          else
+            (* Final thread states of each thread *)
+            let finals := vmap final_states execution_results in
+            (* If a thread has no possible final state, there is no final state *)
+            guard_discard' (∀ tid, finals !!! tid ≠ []);;
+            (* Run the end-of-execution check on each final thread state *)
+            let checked :=
+              vimap (λ tid tss,
+                  map (λ ts,
+                      (ts, prom.(Promising.check_valid_end) tid st.(initmem) ts
+                             st.(events))) tss) finals in
+            let errs := List.concat (List.concat (vmap (map snd) checked)) in
+            (* Register maps of the valid states, without duplicates *)
+            let regs :=
+              vmap (λ tss,
+                  tss
+                  |> omap (λ '(ts, errs),
+                      if errs is [] then Some (prom.(tState_regs) ts) else None)
+                  |> remove_dups) checked in
+            is_error ← mchoosef bool;
+            if (is_error : bool) then
+              err ← mchoosel errs;
+              mthrow err
+            else
+              rs ← mchoosel $ cprodn regs;
+              let archSt :=
+                {|archState.regs := rs;
+                  archState.memory :=
+                    prom.(memory_snapshot) st.(initmem) st.(events);
+                  archState.address_space := prom.(address_space) |} in
+              (* Should always hold as [final_states] are terminated *)
+              term_proof ← guard_discard $ archState.is_terminated term archSt;
+              mret (Some (existT archSt term_proof))
+        | 2 =>
+          let errs := List.concat (vmap errors execution_results) in
+          err ← mchoosel errs;
+          mthrow err
+        | _ =>
+          if bool_decide (∃ x ∈ map out_of_fuel execution_results, (x : bool)) then
+            mthrow "Promise first: out of fuel in enumeration"
+          else mdiscard
+        end in
+      if Config.normalization then explore ()
+      else
+        (* In the default configuration an unfulfillable thread prunes
+           the whole search branch. Prefix certificates can survive a
+           later discard, so normalization explores the other threads. *)
+        guard_discard' (∀ tid, has_behaviour (execution_results !!! tid));;
+        explore ().
+
+    (** Reference transition that recomputes each thread enumeration. *)
+    Definition run_transition_promise_first_uncached (fuel : nat) :
+        Exec.t t string (option {s & archState.is_terminated term s}) :=
+      st ← mGet;
+      (* Find out next possible promises or terminating states for each thread *)
+      let execution_results :=
+        vmap (λ '(tid, ts),
+            enumerate_results_filtered tid (initmem st) fuel ts (events st)
+          ) (venumerate (tstates st)) in
       opt ← mchoosel (seq 0 4);
       match opt : nat with
       | 0 =>
         tid ← mchoosef (fin n);
-        next_ev ← mlift (choose_promise st tid (execution_results !!! tid));
+        next_ev ← mchoosel (execution_results !!! tid).(promises);
         nst ← mlift (promise prom next_ev st);
-        let cache :=
-          vimap (λ tid res,
-              if prom.(mEvent_affects) next_ev tid then None else Some res)
-            execution_results in
-        mSetv (PFMake nst cache);;
+        mSetv nst;;
         mret None
       | 1 =>
-        (* Final thread states of each thread *)
-        let finals := vmap final_states execution_results in
-        (* If a thread has no possible final state, there is no final state *)
-        guard_discard' (∀ tid, finals !!! tid ≠ []);;
-        (* Run the end-of-execution check on each final thread state *)
-        let checked :=
-          vimap (λ tid tss,
-              map (λ ts,
-                  (ts, prom.(Promising.check_valid_end) tid st.(initmem) ts
-                         st.(events))) tss) finals in
-        let errs := List.concat (List.concat (vmap (map snd) checked)) in
-        (* Register maps of the valid states, without duplicates *)
-        let regs :=
-          vmap (λ tss,
-              tss
-              |> omap (λ '(ts, errs),
-                  if errs is [] then Some (prom.(tState_regs) ts) else None)
-              |> remove_dups) checked in
-        is_error ← mchoosef bool;
-        if (is_error : bool) then
-          err ← mchoosel errs;
-          mthrow err
-        else
-          rs ← mchoosel $ cprodn regs;
-          let archSt :=
-            {|archState.regs := rs;
-              archState.memory :=
-                prom.(memory_snapshot) st.(initmem) st.(events);
-              archState.address_space := prom.(address_space) |} in
-          (* Should always hold as [final_states] are terminated *)
-          term_proof ← guard_discard $ archState.is_terminated term archSt;
-          mret (Some (existT archSt term_proof))
+        (* Compute cartesian products of the possible thread states *)
+        tstates ← mchoosel $ cprodn (vmap final_states execution_results);
+        (* Lift them into full promising state *)
+        let st := Make tstates st.(initmem) st.(events) in
+        (* Discard the non-terminated ones *)
+        term_proof ← guard_discard $ terminated prom term st;
+        validate_final_state st;;
+        mret (Some (to_final_archState (make_final st term_proof)))
       | 2 =>
         let errs := List.concat (vmap errors execution_results) in
         err ← mchoosel errs;
@@ -924,6 +1162,11 @@ Module GenPromising (Arch : Arch) (Inter : InterfaceT Arch)
       let step term _ fuel := run_transition_promise_first term fuel in
       opModel.Make n pf_t init step.
 
+    Definition opmodel_pf_uncached : opModel n :=
+      let init _ initSt := from_archState prom initSt in
+      let step term _ fuel := run_transition_promise_first_uncached term fuel in
+      opModel.Make n t init step.
+
     End CPS.
     Arguments to_final_archState {_ _ _}.
   End CPState.
@@ -938,10 +1181,17 @@ Module GenPromising (Arch : Arch) (Inter : InterfaceT Arch)
 
   (** Create a computational model from an ISA model and promising model, using
       the promise-first optimisation *)
+  Definition Promising_to_Modelc_pf_uncached (prom : Promising.Model) (isem : iMon ())
+      (fuel : nat) : archModel.c ∅ :=
+    opModel.to_archModel (@CPState.opmodel_pf_uncached isem prom) fuel.
+
   Definition Promising_to_Modelc_pf (prom : Promising.Model) (isem : iMon ())
       (fuel : nat) : archModel.c ∅ :=
     opModel.to_archModel (@CPState.opmodel_pf isem prom) fuel.
 
+  End WithSearch.
+
+  Include WithSearch DefaultSearch.
 End GenPromising.
 
 Module Type GenPromisingT (Arch : Arch) (Inter : InterfaceT Arch)

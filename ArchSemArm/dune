@@ -5,7 +5,11 @@
  (modules
   ArmInst
   UMPromising
+  UMPromisingExec
   VMPromising
+  VMPromisingExec
+  NormalizationRunners
+  NormalizationVM
   GenAxiomaticArm
   UMArm
   UMSeqArm
