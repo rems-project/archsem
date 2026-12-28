@@ -129,6 +129,8 @@
   PromiseFirstSailVMSwapMachineBridge
   PromiseFirstSailVMSwapPair
   PromiseFirstSailVMFinal
+  PromiseFirstSailVMDefaultStore
+  PromiseFirstSailVMDefaultCounterexample
   PromiseFirstSailVMFuelWitness
   PromiseFirstSailVMCompletingFuelWitness
   PromiseFirstSailVMRunnerFuelGap
@@ -313,6 +315,8 @@
   PromiseFirstSailVMSwapMachineBridge.vo
   PromiseFirstSailVMSwapPair.vo
   PromiseFirstSailVMFinal.vo
+  PromiseFirstSailVMDefaultStore.vo
+  PromiseFirstSailVMDefaultCounterexample.vo
   PromiseFirstSailVMFuelWitness.vo
   PromiseFirstSailVMCompletingFuelWitness.vo
   PromiseFirstSailVMRunnerFuelGap.vo
@@ -481,6 +485,8 @@
   PromiseFirstSailVMSwapMachineBridge.vo
   PromiseFirstSailVMSwapPair.vo
   PromiseFirstSailVMFinal.vo
+  PromiseFirstSailVMDefaultStore.vo
+  PromiseFirstSailVMDefaultCounterexample.vo
   PromiseFirstSailVMFuelWitness.vo
   PromiseFirstSailVMCompletingFuelWitness.vo
   PromiseFirstSailVMRunnerFuelGap.vo
@@ -640,6 +646,8 @@
   PromiseFirstSailVMSwapMachineBridge.vo
   PromiseFirstSailVMSwapPair.vo
   PromiseFirstSailVMFinal.vo
+  PromiseFirstSailVMDefaultStore.vo
+  PromiseFirstSailVMDefaultCounterexample.vo
   PromiseFirstSailVMFuelWitness.vo
   PromiseFirstSailVMCompletingFuelWitness.vo
   PromiseFirstSailVMRunnerFuelGap.vo
