@@ -41,6 +41,8 @@
 (* Proxy to access ZArith module from coq extracted code *)
 include Z
 
+let (==) = Z.equal
+
 (** Pred on natural numbers *)
 let pred_nat n = if n == zero then zero else pred n
 
@@ -50,12 +52,12 @@ let pred_pos n = if n == one then one else pred n
 (** sub on natural numbers *)
 let sub_nat n m =
   let s = n - m in
-  if sign s == -1 then zero else s
+  if Int.equal (sign s) (-1) then zero else s
 
 (** sub on strictly positive numbers *)
 let sub_pos n m =
   let s = n - m in
-  if sign s == 1 then s else one
+  if Int.equal (sign s) 1 then s else one
 
 (** [Z.compare] but into Rocq comparison datatype *)
 let compare_rocq n m : Datatypes.comparison =
@@ -75,9 +77,9 @@ let powZ n m =
       else if n == minus_one then if is_odd m then minus_one else one
       else raise Overflow
 
-let to_nat n = if sign n == -1 then zero else n
+let to_nat n = if Int.equal (sign n) (-1) then zero else n
 
-let to_pos n = if sign n == 1 then n else one
+let to_pos n = if Int.equal (sign n) 1 then n else one
 
 let signZ z = z |> sign |> of_int
 
