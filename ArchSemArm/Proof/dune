@@ -8,7 +8,13 @@
   DefaultVMFacts
   DefaultVMGrowth
   DefaultVMSerialize
-  DefaultVMReverse)
+  DefaultVMReverse
+  DefaultVMRes
+  DefaultVMChoice
+  DefaultVMChoiceSafety
+  DefaultVMChoiceRuns
+  DefaultVMResCounterexample
+  DefaultVMResFinals)
  (theories ArchSemArm))
 
 (alias
