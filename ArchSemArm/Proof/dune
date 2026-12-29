@@ -1,0 +1,22 @@
+(rocq.theory
+ (name ArchSemArm.Proof)
+ (generate_project_file)
+ (modules
+  DefaultVM
+  DefaultVMWalk
+  DefaultVMSafety
+  DefaultVMFacts
+  DefaultVMGrowth
+  DefaultVMSerialize
+  DefaultVMReverse)
+ (theories ArchSemArm))
+
+(alias
+ (name proof)
+ (deps
+  (alias all)))
+
+(alias
+ (name runtest)
+ (deps
+  (alias proof)))
