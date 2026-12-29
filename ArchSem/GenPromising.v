@@ -487,12 +487,32 @@ Module GenPromising (Arch : Arch) (Inter : InterfaceT Arch)
           |> setv (tstate tid) ppst.(PPState.state)
           |> setv events ppst.(PPState.mem).
 
-      (** Run on instruction in specific thread by tid, allowing new promises *)
+      (** Memory is newest first. Recurse over just the new events, then
+          deliver them oldest first with the history at each event. The
+          instruction handler already updated the executing thread. *)
+      Fixpoint broadcast_fresh (owner : fin n) (imem : memoryMap)
+          (count : nat) (mem : PromMemory.t mEvent) (states : vec tState n) :
+          result string (vec tState n) :=
+        match count, mem with
+        | S count', event :: older =>
+            states ← broadcast_fresh owner imem count' older states;
+            vimapM (λ tid ts,
+              if decide (tid = owner) then mret ts
+              else prom.(emit_promise) tid imem mem event ts) states
+        | _, _ => mret states
+        end.
+
+      (** Run one instruction. Fulfilling an existing promise does not
+          extend memory, so its event is not delivered again. *)
       Definition run_tid (tid : fin n) : Exec.t t string () :=
         st ← mGet;
         let handler out :=
           prom.(handle_outcome) n tid (st.(initmem)) out |$> fst in
-        Exec.liftSt (PState_PPState tid) (cinterp handler isem).
+        Exec.liftSt (PState_PPState tid) (cinterp handler isem);;
+        next ← mGet;
+        let count := length next.(events) - length st.(events) in
+        states ← mlift $ broadcast_fresh tid st.(initmem) count next.(events) next.(tstates);
+        msetv tstates states.
 
       (** Emit a promise, updating every thread state. The thread that made
           the promise is [prom.(mEvent_tid) event] *)
