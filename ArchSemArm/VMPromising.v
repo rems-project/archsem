@@ -154,7 +154,7 @@ End TLBI.
 (** Events in the VMPromising history can be either memory writes or TLBI
     effects. The [recipient] is the thread whose TLB is affected by that TLBI
     operation. The [epoch] of a TLBI is the [TState.dsb_epoch] of its emitter
-    when it was issued, it is only used to filter redundant promise orders *)
+    when it was issued *)
 Module Ev.
   Inductive t :=
   | Msg (msg : Msg.t)
@@ -200,17 +200,16 @@ Module Ev.
       events can be swapped without changing the set of behaviours, and the
       swapped order is the one that is explored.
 
-      Writes are never swapped. Two TLBIs can be swapped if they have different
-      recipients and either their affected threads (emitter and recipient) are
-      disjoint, or they have the same emitter and the same epoch (no DSB between
-      them). Swappable TLBIs are explored by increasing recipient *)
+      Only swap TLBIs whose affected threads (emitter and recipient) are
+      disjoint, exploring them by increasing recipient. Even within one epoch,
+      an ISB can separate two TLBIs from the same emitter. Promising the later
+      TLBI first can restrict the CSE times available to the ISB. *)
   Definition out_of_order (ev1 ev2 : t) : bool :=
     match ev1, ev2 with
-    | Tlbi tlbi1 r1 k1, Tlbi tlbi2 r2 k2 =>
+    | Tlbi tlbi1 r1 _, Tlbi tlbi2 r2 _ =>
         let e1 := TLBI.tid tlbi1 in
         let e2 := TLBI.tid tlbi2 in
-        bool_decide (r2 < r1 ∧
-          (e1 ≠ e2 ∧ e1 ≠ r2 ∧ r1 ≠ e2 ∨ e1 = e2 ∧ k1 = k2))
+        bool_decide (r2 < r1 ∧ e1 ≠ e2 ∧ e1 ≠ r2 ∧ r1 ≠ e2)
     | _, _ => false
     end.
 
@@ -1551,9 +1550,7 @@ Module TState.
         xclb : option XclItem.t;
 
         (* The number of DSB SY-type barriers executed so far (in any domain).
-           This is an optimisation-only field: it tags the TLBIs, so that the
-           promise filter can recognise commuting TLBIs. It has no effect on
-           the semantics, outside the filter *)
+           This tags the TLBI events emitted by this thread. *)
         dsb_epoch : nat;
 
         (* The TLB structure. This is for caching purposes. The TLB can be

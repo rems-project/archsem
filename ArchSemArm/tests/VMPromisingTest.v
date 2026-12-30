@@ -731,3 +731,73 @@ Module MSR.
     reflexivity.
   Qed.
 End MSR.
+
+(* Thread 1 changes TTBR0, then invalidates the next block locally. An ISB
+   can occur after this invalidation, keeping a refill from the old root.
+   Promising the later broadcast to thread 0 first would force the ISB to
+   precede the local invalidation and lose the permission fault. *)
+Module TLBIAcrossISB.
+  Definition init_reg pc : registerMap :=
+    ∅
+    |> reg_insert _PC pc
+    |> reg_insert CurrentEL 1
+    |> reg_insert SCTLR_EL1 1
+    |> reg_insert TCR_EL1 0
+    |> reg_insert TTBR0_EL1 0
+    |> reg_insert ID_AA64MMFR1_EL1 0x2000000000
+    |> reg_insert R1 0x2000
+    |> reg_insert R4 0x40000
+    |> reg_insert R7 0x80000
+    |> reg_insert VBAR_EL1 0x9000
+    |> reg_insert ESR_EL1 0
+    |> reg_insert FAR_EL1 0
+    |> reg_insert ELR_EL1 0
+    |> reg_insert SPSR_EL1 0
+    |> reg_insert SPSel 0
+    |> reg_insert NZCV 0
+    |> reg_insert DAIF 0.
+
+  Definition init_mem : memoryMap :=
+    ∅
+    (* Both roots map the same blocks. Only the old root sets PXN on the second. *)
+    |> mem_insert 0 8 0x1003
+    |> mem_insert 0x1000 8 0x401
+    |> mem_insert 0x1008 8 0x20000040000401
+    |> mem_insert 0x2000 8 0x3003
+    |> mem_insert 0x3000 8 0x401
+    |> mem_insert 0x3008 8 0x40000401
+    |> mem_insert 0x3fffffe8 4 0xd5182001  (* MSR TTBR0_EL1, X1 *)
+    |> mem_insert 0x3fffffec 4 0xd5088764  (* TLBI VAAE1, X4 *)
+    |> mem_insert 0x3ffffff0 4 0xd5033fdf  (* ISB *)
+    |> mem_insert 0x3ffffff4 4 0xd5088367  (* TLBI VAAE1IS, X7 *)
+    |> mem_insert 0x3ffffff8 4 0xd5033b9f  (* DSB ISH *)
+    |> mem_insert 0x3ffffffc 4 0xd5033fdf  (* ISB *)
+    |> mem_insert 0x40000000 4 0xd503201f. (* NOP *)
+
+  Definition initState : archState 2%nat :=
+    {|archState.memory := init_mem;
+      archState.regs := [# init_reg 0x6000; init_reg 0x3fffffe8];
+      archState.address_space := PAS_NonSecure |}.
+
+  Definition termCond : terminationCondition 2%nat :=
+    [# [0x6000]; [0x40000004; 0x9000]].
+
+  Definition test_results_pf :=
+    VMPromising_pf true arm_sem 10%nat 2%nat termCond initState.
+
+  (* The NOP can execute or its fetch can take the exception vector. *)
+  Goal reg_extract _PC 1%fin <$> test_results_pf ≡ Listset [Ok 0x40000004%Z; Ok 0x9000%Z].
+  Proof.
+    vm_compute (_ <$> _).
+    set_solver.
+  Qed.
+End TLBIAcrossISB.
+
+Section DisjointTLBIs.
+  #[local] Open Scope nat_scope.
+
+  (* Disjoint emitters and recipients still permit reordering. *)
+  Goal filter_commuting_promises 4 1 [Ev.Tlbi (TLBI.All 3) 2 0]
+    [Ev.Tlbi (TLBI.All 1) 0 0] = [].
+  Proof. reflexivity. Qed.
+End DisjointTLBIs.
